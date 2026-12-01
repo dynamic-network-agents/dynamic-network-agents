@@ -65,6 +65,77 @@ def test_classify_f2_background_pushes_over():
     assert _classify(g, svcs) == FlowClass.F2
 
 
+def test_classify_f1_wins_over_f2_regardless_of_endpoint_order():
+    """F1 优先于 F2：同一 flow 的两端分别被判 F1 / F2 时，整体必须是 F1。
+
+    回归用例（顺序依赖 bug）：旧实现按 service 逐条「首个命中即返回」，
+    若先访问到 F2 那一端就返回 F2，把另一端的 F1（更严重的物理墙）掩盖掉。
+
+    构造（UAV1/UAV2/UAV3 接入容量均 10M）：
+    - (UAV2, 出向) → test-only 5M ≤ 容量，但 test+bg 12M > 容量 → **F2**
+    - (UAV1, 入向) → test-only 12M > 容量（5M 来自本 flow + 7M 来自别的 flow）→ **F1**
+
+    被分类的 flow 是 (UAV1,UAV2)；TSV2/UAV3 属于另一个 flow，只参与
+    `per_uav_demand` 的 node 级聚合，不参与本 flow 的分类。
+    """
+    g = _graph()
+    g.add_node("UAV3", node_type="uav")
+    g.add_edge("UAV3", "GND1", key="L4", link_id="L4", link_type="microwave",
+                delay_ms=1.0, jitter_ms=0.5, bandwidth_bps=10_000_000,
+                ber=1e-6, packet_loss_rate=0.0005, delay=1.0)
+    all_services = [
+        # —— flow (UAV1, UAV2)：被分类的对象 ——
+        _svc("TSV1", "UAV2", "UAV1", 5_000_000),
+        _svc("BGV1", "UAV2", "UAV1", 7_000_000, cat="background"),
+        # —— flow (UAV1, UAV3)：只贡献 node 级聚合 ——
+        _svc("TSV2", "UAV3", "UAV1", 7_000_000),
+    ]
+    flow_services = [s for s in all_services if s.service_id in ("TSV1", "BGV1")]
+    access = uav_access_links(g)
+    demand = per_uav_demand(all_services)
+
+    assert classify_flow(flow_services, access, demand) == FlowClass.F1
+    # 交换 test 业务顺序，结论不变（不再依赖遍历顺序）
+    assert classify_flow(
+        [flow_services[1], flow_services[0]], access, demand,
+    ) == FlowClass.F1
+
+
+def test_classify_checks_both_directions_of_same_node():
+    """同一个 UAV 的出向/入向要分别判定（flow 内业务可双向）。
+
+    UAV1 出向 test-only 仅 1M（不超容），入向 test-only 12M（超容）→ 必须判 F1。
+    若只按「节点」判一次、或只判其中一个方向，会漏掉入向的 F1。
+    """
+    g = _graph()
+    svcs = [
+        _svc("TSV1", "UAV1", "UAV2", 1_000_000),
+        _svc("TSV2", "UAV2", "UAV1", 12_000_000),
+    ]
+    assert _classify(g, svcs) == FlowClass.F1
+
+
+def test_classify_ignores_duplicate_direction_pairs():
+    """同一 (节点,方向) 被多条业务重复触达时，判定只算一次。
+
+    两条同向 test 业务触达同一个 (节点,方向)：重复求值不改变结论。
+    """
+    g = _graph()
+    svcs = [
+        _svc("TSV1", "UAV1", "UAV2", 6_000_000),
+        _svc("TSV2", "UAV1", "UAV2", 6_000_000),
+    ]
+    # UAV1 出向 test-only = 12M > 容量 10M → F1
+    assert _classify(g, svcs) == FlowClass.F1
+
+
+def test_classify_no_test_service_is_f3():
+    """纯背景 flow 没有要保的业务，判 F3（不参与容量优化）。"""
+    g = _graph()
+    svcs = [_svc("BGV1", "UAV1", "UAV2", 50_000_000, cat="background")]
+    assert _classify(g, svcs) == FlowClass.F3
+
+
 def test_access_links_pick_widest_adjacent_link():
     """一个 UAV 有多条接入链路时取最粗那条（判 F1/F2 的乐观上界口径）。"""
     g = _graph()

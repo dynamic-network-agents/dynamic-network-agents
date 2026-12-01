@@ -3,6 +3,8 @@
 判据是**端点接入链路**的方向需求：test-only 装不下 → F1；test 装得下但
 test+background 装不下 → F2；都装得下 → F3。F1/F2 属硬失败（物理容量墙，
 不是路由问题），闭环对它们「钉住」不做动作。
+
+**判定单位是 (节点, 方向) 对**，且 **F1 优先于 F2**——详见 `classify_flow`。
 """
 from __future__ import annotations
 
@@ -60,27 +62,41 @@ def classify_flow(
     access: dict[str, tuple[str, int]],
     demand: UavDemand,
 ) -> FlowClass:
-    """按端点接入链路的 test-only / test+bg 需求给 flow 分类。"""
+    """按端点接入链路的 test-only / test+bg 需求给 flow 分类。
+
+    **判定单位是 (节点, 方向) 对**，不是 service：`demand` / `access` 都是 node 级
+    的，同一个节点的两个方向要分别比。flow 内的业务可以双向（flow_key 是无序对），
+    所以同一个节点会以「出向 + 入向」两种身份各出现一次。
+
+    **F1 优先于 F2**（两者都是「硬失败」，但 F1 更严重）：
+    - F1：某方向上**纯 test** 需求 > 接入容量 → 物理容量墙，重路由无解；
+    - F2：test 装得下，但 test+background 超容 → 背景诱因，可让背景让路缓解。
+
+    判定必须**先扫全部方向判 F1，再判 F2**：早返回会让「先命中的 F2」掩盖
+    「另一个方向上的 F1」，使同一 flow 的分类取决于遍历顺序（顺序依赖 bug）。
+    """
     test_services = [s for s in services if service_is_test(s)]
     if not test_services:
         return FlowClass.F3
+
+    # 去重 (节点, 方向) 对：同一节点的同方向需求在 demand 里只算一次，
+    # 重复求值没有意义（只会把同一组 node 级数值读多遍）。
+    pairs: set[tuple[str, bool]] = set()
     for service in test_services:
-        endpoints = (
-            (service.src_node_id, True),
-            (service.dst_node_id, False),
-        )
-        for node_id, is_outgoing in endpoints:
-            if node_id not in access:
-                continue
-            _, capacity = access[node_id]
-            if is_outgoing:
-                if demand.out_test_only[node_id] > capacity:
-                    return FlowClass.F1
-                if demand.out_all[node_id] > capacity:
-                    return FlowClass.F2
-            else:
-                if demand.in_test_only[node_id] > capacity:
-                    return FlowClass.F1
-                if demand.in_all[node_id] > capacity:
-                    return FlowClass.F2
-    return FlowClass.F3
+        pairs.add((service.src_node_id, True))
+        pairs.add((service.dst_node_id, False))
+
+    over_capacity = False
+    for node_id, is_outgoing in pairs:
+        if node_id not in access:
+            continue
+        _, capacity = access[node_id]
+        if is_outgoing:
+            test_only, total = demand.out_test_only[node_id], demand.out_all[node_id]
+        else:
+            test_only, total = demand.in_test_only[node_id], demand.in_all[node_id]
+        if test_only > capacity:
+            return FlowClass.F1        # 物理墙：纯 test 都装不下，最严重
+        if total > capacity:
+            over_capacity = True       # 背景挤占：记下来，等所有方向都扫完再定
+    return FlowClass.F2 if over_capacity else FlowClass.F3
