@@ -91,3 +91,51 @@ def test_candidate_paths_filters_static_qos_violations():
         g, ("UAV1", "UAV2"), strict, PlanConfig(candidate_path_count=5),
     )
     assert candidates == [["L1", "L2", "L3"]]
+
+
+# --------------------------------------------------------------------------- 主接入约束（N0）
+def test_candidate_paths_respects_primary_access():
+    """首/末跳不是主接入链路的候选必须被剔除（N0）。
+
+    仿真器把 flow 的入口/出口交换机钉在两端主机的**首条接入链路**上
+    （`sdncommon.py:267,311-313`），提交路径首/末跳不符会被 1004 拒
+    （`ctrl.py:113-116`「路径必须从入口交换机 sN 开始」）。
+    """
+    g = _chain_graph()
+    key = ("UAV1", "UAV2")
+    # 主接入：源端 L1、宿主 L3
+    candidates = candidate_paths(
+        g, key, _requirement(), PlanConfig(candidate_path_count=5),
+        access=("L1", "L3"),
+    )
+    assert candidates
+    assert all(c[0] == "L1" and c[-1] == "L3" for c in candidates)
+    # 备接入（L4/L5 那条）被挡掉
+    assert not any(c[0] == "L4" for c in candidates)
+
+
+def test_candidate_paths_without_access_keeps_all():
+    """拿不到主接入时（无已装路径）不施加该约束。"""
+    g = _chain_graph()
+    candidates = candidate_paths(
+        g, ("UAV1", "UAV2"), _requirement(), PlanConfig(candidate_path_count=5),
+        access=None,
+    )
+    assert ["L4", "L5", "L3"] in candidates
+
+
+# --------------------------------------------------------------------------- 并行边展开（N2）
+def test_candidate_paths_expands_parallel_variants():
+    """并行边的备选要能作为候选出现（N2：折叠会把备路压掉）。"""
+    g = _chain_graph()
+    # 给 GND1—GND2 加一条并行边 L2b（带宽窄、时延大）
+    g.add_edge(
+        "GND1", "GND2", key="L2b", link_id="L2b", link_type="microwave",
+        delay_ms=2.0, jitter_ms=0.5, bandwidth_bps=1_000_000,
+        ber=1e-6, packet_loss_rate=0.0005, delay=2.0,
+    )
+    candidates = candidate_paths(
+        g, ("UAV1", "UAV2"), _requirement(), PlanConfig(candidate_path_count=5),
+    )
+    assert ["L1", "L2", "L3"] in candidates
+    assert ["L1", "L2b", "L3"] in candidates      # 并行备路被展开成候选

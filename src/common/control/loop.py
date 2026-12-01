@@ -198,7 +198,9 @@ class Orchestrator:
             link_cost_weights=self.config.link_cost_weights,
             excluded_paths=self.verifier.penalized_paths,
         )
-        plans = plan(snapshot.flows, snapshot.graph, plan_config)
+        plans = plan(
+            snapshot.flows, snapshot.graph, plan_config, snapshot.primary_access,
+        )
         predicted = predicted_compliance(plans, snapshot.graph, plan_config)
         batch = build_dispatch_batch(
             plans, snapshot.current_paths, snapshot.graph, plan_config,

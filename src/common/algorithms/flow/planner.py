@@ -27,6 +27,7 @@ F1/F2 只给一条静态可行路径（不投入容量优化）。
 from __future__ import annotations
 
 import networkx as nx
+import logging
 
 from common.algorithms.flow.candidates import candidate_paths, normalize_path
 from common.algorithms.flow.classification import (
@@ -50,6 +51,8 @@ from common.algorithms.flow.scoring import (
 )
 from common.modeling.flow import FlowKey, flow_requirement, flow_weight
 from common.modeling.models import Service
+
+log = logging.getLogger("planner")
 
 __all__ = [
     # —— 数据模型 ——
@@ -82,17 +85,24 @@ def plan(
     flows: dict[FlowKey, list[Service]],
     graph: nx.MultiGraph,
     config: PlanConfig | None = None,
+    primary_access: dict[FlowKey, tuple[str, str]] | None = None,
 ) -> dict[FlowKey, FlowPlan]:
     """为每个 flow 选一条路径；返回 flow_key -> FlowPlan。
 
-    纯函数：同一 `(flows, graph, config)` 必然得到同一结果（无随机性）。
-    是否下发由调用方按「修复失效路径 / Δscore ≥ Δmin」决定
+    纯函数：同一 `(flows, graph, config, primary_access)` 必然得到同一结果
+    （无随机性）。是否下发由调用方按「修复失效路径 / Δscore ≥ Δmin」决定
     （见 `common/control/dispatch_gate.py`）。
+
+    `primary_access`：flow_key -> `(源主接入 linkId, 宿主接入 linkId)`（N0）。
+    仿真器把 flow 的入口/出口交换机钉在主机**首条接入链路**上，提交路径的
+    首/末跳不符会被拒（1004「路径必须从入口交换机 sN 开始」）。给了就作为
+    候选过滤条件；没给（拿不到已装路径）则不施加该约束。
     """
     cfg = config or PlanConfig()
     access = uav_access_links(graph)
     all_services = [s for services in flows.values() for s in services]
     demand = per_uav_demand(all_services)
+    primary_access = primary_access or {}
 
     # ---- 阶段一：为每条 flow 建计划对象 + 生成候选路径 ----
     # 无任何带 requirement 业务的 flow 直接不参与优化（requirement 为 None）。
@@ -111,7 +121,11 @@ def plan(
             weight=flow_weight(services),
             flow_class=classify_flow(services, access, demand),
         )
-        flow_plan.candidates = candidate_paths(graph, key, requirement, cfg)
+        flow_plan.candidates = candidate_paths(
+            graph, key, requirement, cfg, access=primary_access.get(key),
+        )
+        if not flow_plan.candidates:
+            log.warning("flow %s 没有候选路径", key)
         plans[key] = flow_plan
 
     # ---- 阶段二：贪心放置（先 test 后背景，边放边记负载）----

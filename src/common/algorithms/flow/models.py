@@ -66,6 +66,8 @@ class PlanConfig:
     enable_local_search: bool = True        # 是否做局部搜索（hill-climb）
     local_search_rounds: int = 10           # 局部搜索轮数上限
     utilization_limit: float = 1.0          # 预测达标阈值：自身方向最大利用率 ≤ 该值
+    # 单条 K-最短路径展开出的并行备选变体上限（N2：主选 + 各跳备选）
+    max_parallel_variants: int = 8
     # 实测违约过的路径：flow_key -> {路径元组}，规划时剔除（无其它候选时回退）
     excluded_paths: dict[FlowKey, set[tuple[str, ...]]] = field(default_factory=dict)
 

@@ -9,11 +9,18 @@
 注：EXT001 是建网时合成的叶子节点（nodeId 固定为 `EXT001`，仅一条光纤连
 第一个地面节点），业务 src/dst 都是 UAV/AIR，本就不会穿越它；这里按 nodeId
 显式剔除，避免把 1Gbps 光纤误当可用的业务链路。
+
+**并行链路的择优规则（N2）**：仿真器允许同一对节点之间有多条链路（骨干
+fiber+satcom 双路、簇内 mesh 环边×最近邻边撞车）。`node_path_to_link_ids`
+原先只按 `delay` 取最小者，会挑中「时延最小但带宽更窄」的那条 → 静态 QoS
+的 `min(bw) < 需求` 把整条路误杀，而另一条并行边其实可行。现在改为
+**带宽够用优先、时延次之**。
 """
 from __future__ import annotations
 
 import networkx as nx
 
+from common.modeling.flow import FlowKey
 from common.modeling.models import Link, Node
 
 
@@ -79,23 +86,89 @@ def link_endpoints(graph: nx.MultiGraph, link_id: str) -> tuple[str, str]:
             return (u, v)
     raise KeyError(f"链路 {link_id} 不在图中")
 
+def _pick_parallel(
+    options: list[tuple[str, dict]],
+    prefer_bw: int | None,
+) -> str:
+    """并行链路里挑一条：**带宽够用优先，其次时延最小**（N2）。
 
-def node_path_to_link_ids(graph: nx.MultiGraph, node_path: list[str]) -> list[str]:
-    """节点路径 -> 链路 id 序列；每跳在并行链路中取时延最小者。"""
+    `prefer_bw` 是本 flow 的需求带宽。仿真器逐业务校验 `min(路径各链路带宽)
+    ≥ 需求`（`sim_src/netsim/openapi.py:697`），若按时延最小挑到一条窄边，
+    静态 QoS 会把整条路误杀，而另一条并行边可能可行。
+    """
+    pool = options
+    if prefer_bw is not None:
+        fitting = [(k, d) for k, d in options
+                   if int(d.get("bandwidth_bps", 0)) >= prefer_bw]
+        if fitting:
+            pool = fitting
+    return min(pool, key=lambda kv: kv[1].get("delay", 0.0))[0]
+
+
+def node_path_link_options(
+    graph: nx.MultiGraph,
+    node_path: list[str],
+    prefer_bw: int | None = None,
+) -> list[list[str]]:
+    """节点路径每一跳的**并行备选链路**（按择优顺序，首项是主选）。
+
+    仿真器允许同一对节点之间有多条链路（骨干 fiber+satcom 双路；簇内 mesh
+    的环边与最近邻边撞车也会产生并行）。Yen K-最短在 MultiGraph 上要先折叠
+    成简单图，折叠会把并行边压成一条 —— 这里把备选**还原**出来，候选生成
+    再展开成"单跳替换"变体，让备路真正能被选中（N2）。
+    """
+    options: list[list[str]] = []
+    for i in range(len(node_path) - 1):
+        u, v = node_path[i], node_path[i + 1]
+        if not graph.has_edge(u, v):
+            raise KeyError(f"节点 {u} 与 {v} 之间无链路")
+        items = list(graph[u][v].items())
+        ordered = sorted(items, key=lambda kv: (
+            0 if (prefer_bw is not None
+                   and int(kv[1].get("bandwidth_bps", 0)) >= prefer_bw) else 1,
+            kv[1].get("delay", 0.0),
+        ))
+        options.append([k for k, _ in ordered])
+    return options
+
+
+def node_path_to_link_ids(
+    graph: nx.MultiGraph,
+    node_path: list[str],
+    prefer_bw: int | None = None,
+) -> list[str]:
+    """节点路径 -> 链路 id 序列；每跳在并行链路中择优（带宽够用优先、时延次之）。"""
     link_ids: list[str] = []
     for i in range(len(node_path) - 1):
         u, v = node_path[i], node_path[i + 1]
-        best_key: str | None = None
-        best_delay: float | None = None
-        for key, data in graph[u][v].items():
-            d = data.get("delay", 0.0)
-            if best_delay is None or d < best_delay:
-                best_delay = d
-                best_key = key
-        if best_key is None:
+        if not graph.has_edge(u, v):
             raise KeyError(f"节点 {u} 与 {v} 之间无链路")
-        link_ids.append(best_key)
+        link_ids.append(_pick_parallel(list(graph[u][v].items()), prefer_bw))
     return link_ids
+
+
+def normalize_path(
+    graph: nx.MultiGraph,
+    flow_key: FlowKey,
+    path: list[str] | tuple[str, ...] | None,
+) -> list[str] | None:
+    """把路径归一化成 `flow_key[0] → flow_key[1]` 方向；不连续/链路缺失返回 None。
+
+    仿真器存的 flow 路径方向取决于最后一次提交的顺序，可能与本端约定相反；
+    容量记账（`directional_demand`）要求路径从 `flow_key[0]` 起步，故先归一化。
+
+    （原在 `common/algorithms/flow/candidates.py`，移到这里是因为它只依赖图
+    本身，`common/perception` 也要用（推导主接入链路），而 perception 只允许
+    依赖 `common/modeling` + `common/algorithms.topology`。）
+    """
+    if not path:
+        return None
+    link_ids = list(path)
+    if not validate_path(graph, link_ids, flow_key[0], flow_key[1]):
+        return link_ids
+    if not validate_path(graph, link_ids[::-1], flow_key[0], flow_key[1]):
+        return link_ids[::-1]
+    return None
 
 
 def validate_path(graph: nx.MultiGraph, link_ids: list[str], src: str, dst: str) -> list[str]:

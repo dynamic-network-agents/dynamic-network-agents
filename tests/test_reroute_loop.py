@@ -17,8 +17,23 @@ class Clock:
 
 
 class MockClient:
+    """仿真器 mock。
+
+    **忠实仿真器的两条路径约束**（否则测试语义与仿真器不一致）：
+
+    - **入口/出口交换机固定**：flow 的入口交换机 = 源主机**首条接入链路**所在的
+      交换机（`sim_src/netsim/sdncommon.py:267,311-313`），提交路径的首/末跳
+      必须是这两条接入链路，否则 1004「路径必须从入口交换机 sN 开始」
+      （`sim_src/netsim/ctrl.py:113-116`）。本 mock 用 `_links` 列表顺序
+      （= 场景文件顺序）取"首条接入链路"来判定。
+    - **业务启动即有路径**：仿真器在业务创建时就装好初始路径
+      （`openapi.py:485` `_install_service_path`），所以 mock 对未显式给路径的
+      业务按"最短时延路径"补一条初始路径（否则规划器拿不到主接入 → 无法判方向）。
+    """
+
     def __init__(self, topology, links, services, current_paths=None,
-                 server_ts_us=1_800_000_000_000_000, actual=None, event_queue=None):
+                 server_ts_us=1_800_000_000_000_000, actual=None, event_queue=None,
+                 install_default_paths=True):
         self._topology = topology
         self._links = links
         self._services = services
@@ -31,6 +46,83 @@ class MockClient:
         self.service_calls = 0
         self.emit_own_events = False     # 模拟仿真器每次 set_path 写一条 pathChanged 事件
         self._event_seq = 0
+        if install_default_paths:
+            self._install_default_paths()
+
+    # ------------------------------------------------------------ 仿真器语义辅助
+    def _node_type(self, nid: str) -> str:
+        for n in self._topology["nodes"]:
+            if n["nodeId"] == nid:
+                return n.get("nodeType", "")
+        return ""
+
+    def _access_entry(self) -> dict[str, str]:
+        """每个主机（uav/air）的首条接入链路（按 links 列表顺序）。"""
+        out: dict[str, str] = {}
+        for l in self._links:
+            for host, peer in ((l["srcNodeId"], l["dstNodeId"]),
+                               (l["dstNodeId"], l["srcNodeId"])):
+                if self._node_type(host) != "ground" and host not in out:
+                    out[host] = l["linkId"]
+        return out
+
+    def _default_path(self, src: str, dst: str) -> list[str]:
+        """最短时延路径（模拟仿真器 `_bfs_via` 的兜底装路径）。"""
+        import heapq
+        adj: dict[str, list[tuple[str, float, str]]] = {}
+        for l in self._links:
+            if l.get("status") != "up":
+                continue          # 断链不参与路径搜索
+            d = float(l.get("params", {}).get("delayMs", 0.0))
+            adj.setdefault(l["srcNodeId"], []).append((l["dstNodeId"], d, l["linkId"]))
+            adj.setdefault(l["dstNodeId"], []).append((l["srcNodeId"], d, l["linkId"]))
+        dist = {src: 0.0}
+        prev: dict[str, tuple[str, str]] = {}
+        pq = [(0.0, src)]
+        while pq:
+            cost, node = heapq.heappop(pq)
+            if cost > dist.get(node, 1e18):
+                continue
+            if node == dst:
+                break
+            for nxt, d, lid in sorted(adj.get(node, [])):
+                if cost + d < dist.get(nxt, 1e18):
+                    dist[nxt] = cost + d
+                    prev[nxt] = (node, lid)
+                    heapq.heappush(pq, (cost + d, nxt))
+        if dst not in dist:
+            return []
+        out: list[str] = []
+        cur = dst
+        while cur != src:
+            parent, lid = prev[cur]
+            out.append(lid)
+            cur = parent
+        return list(reversed(out))
+
+    def _install_default_paths(self) -> None:
+        """给没有显式路径的业务补一条初始路径（仿真器在业务创建时就装好了）。"""
+        for sid, svc in self._services.items():
+            if sid in self._current_paths:
+                continue
+            path = self._default_path(svc["srcNodeId"], svc["dstNodeId"])
+            if path:
+                self._current_paths[sid] = path
+
+    def _entry_pair(self, src: str, dst: str) -> tuple[str, str]:
+        """该 flow 的 (入口接入链路, 出口接入链路)。
+
+        仿真器的 flow 入口绑定 ip1 侧主机（`sdncommon.py:311-313`）；mock 用
+        "接入链路在 links 列表里出现更早的那个主机"作为 ip1 侧（确定性且稳定）。
+        """
+        entry = self._access_entry()
+        a, b = entry.get(src), entry.get(dst)
+        if a is None or b is None:
+            return (a or "", b or "")
+        order = {l["linkId"]: i for i, l in enumerate(self._links)}
+        if order.get(a, 1e9) <= order.get(b, 1e9):
+            return (a, b)
+        return (b, a)
 
     def get_time(self):
         return {"time": "00:00:00.000000", "tsUs": self._server_ts_us}
@@ -66,6 +158,11 @@ class MockClient:
 
     def set_service_path(self, sid, src, dst, segments, request_id=None):
         ids = [seg["id"] for seg in segments]
+        # 仿真器校验：路径首/末跳必须是该 flow 的入口/出口接入链路
+        entry, exit_ = self._entry_pair(src, dst)
+        if entry and exit_ and {ids[0], ids[-1]} != {entry, exit_}:
+            return {"result": "rejected",
+                    "reason": f"路径必须从入口交换机开始（期望 {entry}/{exit_}）"}
         self.applied.append((sid, ids))
         # 仿真器按**提交顺序**把 flow 路径存进 path_info，再原样返回给同 flow 的所有业务
         self._current_paths[sid] = ids
@@ -109,7 +206,15 @@ def _service(sid="TSV0001", src="UAV1", dst="UAV2", pri=4, bw=1_000_000, cat="te
 
 
 def test_step_plans_and_applies_when_no_current_path():
-    client = MockClient(_topology(), _links(), {"TSV0001": _service()}, current_paths={})
+    """业务还没装上路径（仿真器尚未装初始路径）→ 规划器选一条下发。
+
+    注意：真实仿真器在业务创建时就装好初始路径（`openapi.py:485`），所以这个
+    状态罕见；这里用 `install_default_paths=False` 显式构造。
+    """
+    client = MockClient(
+        _topology(), _links(), {"TSV0001": _service()},
+        current_paths={}, install_default_paths=False,
+    )
     orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, min_switch_interval_s=0))
     assert orch.step(force=True) == 1
     assert client.applied == [("TSV0001", ["L1", "L2", "L3"])]
@@ -119,7 +224,7 @@ def test_step_reverses_path_for_reverse_service():
     # 业务方向 UAV2→UAV1（flow_key 排序为 (UAV1, UAV2)），下发应反转为 L3,L2,L1
     client = MockClient(
         _topology(), _links(), {"TSV0002": _service("TSV0002", "UAV2", "UAV1")},
-        current_paths={},
+        current_paths={}, install_default_paths=False,
     )
     orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, min_switch_interval_s=0))
     assert orch.step(force=True) == 1
@@ -175,11 +280,17 @@ def _two_path_topology():
     ]}
 
 
-def _two_path_links(bw_main=10_000_000, bw_alt=10_000_000):
+def _two_path_links(bw_main=10_000_000, bw_alt=10_000_000, down=("L2c",)):
+    """UAV1/UAV2 之间：主路 L1-L2-L3；旁路 L4-L5（**非接入链路**，受主接入约束不可用）；
+    GND1—GND2 之间另有并行边 L2b（通）与 L2c（断），提供首/末跳相同的备选。
+
+    并行链路是仿真器的常态（N2：骨干 fiber+satcom 双路、簇内 mesh 环边×最近邻
+    边撞车），这里用它构造"同一条 flow 的另一条合法路径"。
+    """
     def mk(lid, s, d, delay=1.0, bw=bw_main):
         return {
             "linkId": lid, "linkType": "microwave", "srcNodeId": s, "dstNodeId": d,
-            "status": "up",
+            "status": "down" if lid in down else "up",
             "params": {"delayMs": delay, "jitterMs": 0.5, "bandwidthBps": bw,
                        "ber": 1e-6, "packetLossRate": 0.0005},
         }
@@ -187,6 +298,8 @@ def _two_path_links(bw_main=10_000_000, bw_alt=10_000_000):
         mk("L1", "UAV1", "GND1"), mk("L2", "GND1", "GND2"), mk("L3", "GND2", "UAV2"),
         mk("L4", "UAV1", "GND3", 2.0, bw_alt), mk("L5", "GND3", "UAV2", 2.0, bw_alt),
         mk("L6", "GND2", "UAV3"),
+        mk("L2b", "GND1", "GND2", 1.5, bw_alt),      # 并行边（通）
+        mk("L2c", "GND1", "GND2", 2.0, bw_alt),      # 并行边（断）
     ]
 
 
@@ -233,7 +346,11 @@ def test_own_path_change_event_is_not_actionable():
 
 def test_no_repost_after_one_batch():
     """一个 epoch 下发一次后，静置/校验/心跳阶段都不应再次下发。"""
-    client = MockClient(_two_path_topology(), _two_path_links(), {"TSV0001": _service()})
+    # 现状路径经过已断的并行边 L2c → 属「需要修复」→ 规划器改走 L2 → 下发一次
+    client = MockClient(
+        _two_path_topology(), _two_path_links(), {"TSV0001": _service()},
+        current_paths={"TSV0001": ["L1", "L2c", "L3"]},
+    )
     clock = Clock()
     orch = _orch(client, clock)
     assert orch.step(force=True) == 1
@@ -249,7 +366,10 @@ def test_no_repost_after_one_batch():
 
 
 def test_settle_aborts_on_new_actionable_event():
-    client = MockClient(_two_path_topology(), _two_path_links(), {"TSV0001": _service()})
+    client = MockClient(
+        _two_path_topology(), _two_path_links(), {"TSV0001": _service()},
+        current_paths={"TSV0001": ["L1", "L2c", "L3"]},
+    )
     clock = Clock()
     orch = _orch(client, clock)
     assert orch.step(force=True) == 1
@@ -263,7 +383,11 @@ def test_settle_aborts_on_new_actionable_event():
 
 
 def test_delta_min_blocks_zero_gain_background_move():
-    """背景流从 85% 的链路挪到 8.5% 的链路：Δscore=0，不应为此制造 churn。"""
+    """背景流换到另一条路径：Δscore=0（背景流权重 0），不应为此制造 churn。
+
+    备选路径 (L1,L2b,L3) 与现状 (L1,L2,L3) 首/末跳相同（受主接入约束），
+    只是中间跳换成并行边 L2b。
+    """
     def scenario():
         client = MockClient(
             _two_path_topology(), _two_path_links(bw_alt=100_000_000),
@@ -297,9 +421,14 @@ def test_hard_flow_costs_no_action():
 
 
 def test_verify_mismatch_penalizes_path_and_corrects():
-    """实测违约 → 该路径进惩罚集 → 有界纠正轮换到另一条路径。"""
+    """实测违约 → 该路径进惩罚集 → 有界纠正轮换到另一条路径。
+
+    初始路径经过已断的并行边 L2c（需修复）→ 规划器改走 L2 → 下发 → 实测违约
+    → 该路径进惩罚集 → 纠正轮换到另一条合法路径 L2b。
+    """
     client = MockClient(
         _two_path_topology(), _two_path_links(), {"TSV0001": _service()},
+        current_paths={"TSV0001": ["L1", "L2c", "L3"]},
         actual={"TSV0001": False},
     )
     clock = Clock()
@@ -314,7 +443,10 @@ def test_verify_mismatch_penalizes_path_and_corrects():
 
 
 def test_batch_budget_stops_optimization():
-    client = MockClient(_two_path_topology(), _two_path_links(), {"TSV0001": _service()})
+    client = MockClient(
+        _two_path_topology(), _two_path_links(), {"TSV0001": _service()},
+        current_paths={"TSV0001": ["L1", "L2c", "L3"]},
+    )
     clock = Clock()
     orch = _orch(client, clock, max_batches_per_run=1)
     assert orch.step(force=True) == 1
@@ -332,6 +464,7 @@ def test_own_post_events_do_not_abort_batch_or_trigger_replan():
     client = MockClient(
         _two_path_topology(), _two_path_links(),
         {"TSV0001": _service(), "TSV0003": _service("TSV0003", dst="UAV3")},
+        current_paths={"TSV0001": ["L1", "L2c", "L3"], "TSV0003": ["L1", "L2c", "L6"]},
     )
     client.emit_own_events = True
     clock = Clock()

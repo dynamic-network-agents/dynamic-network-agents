@@ -27,7 +27,7 @@ def optimize_flow(
         if not check_qos(qos, requirement).feasible:
             continue
         cost = path_cost(link_ids, graph, weights)
-        candidates.append((cost, qos.delay_ms, link_ids))
+        candidates.append((cost, qos.delay_ms, link_ids))   # todo 为什么按照时延对 candidates 排序
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x[0], x[1]))  # 代价升序，时延升序
