@@ -29,6 +29,7 @@ docs/
 │   └── 算法边界与停止条件.md      #   能解/不能解、三重停止条件、参数影响
 ├── common/                     # ← src/common/
 │   ├── simulator/接口清单与语义.md
+│   ├── simulator/场景脚本特征梳理.md  #  仿真脚本侧特征（事实底座，非 src/ 对应模块）
 │   ├── modeling/数学建模方案.md
 │   ├── perception/感知口径与事件机制.md
 │   ├── control/闭环状态机与收敛判据.md
@@ -65,8 +66,10 @@ docs/
 | 文档 | 对应代码 | 内容 |
 |---|---|---|
 | [接口清单与语义](common/simulator/接口清单与语义.md) | `common/simulator/` | 12 个接口、数据模型、错误码、路径下发受理、调用计量口径 |
+| [场景脚本特征梳理](common/simulator/场景脚本特征梳理.md) | （事实底座，不对应代码模块） | 拓扑三层结构与分簇、链路能力区间、业务类型与需求、**事件簇时间结构/密度/劣化倍率**、静态与实测 QoS 分叉、**资源争用真实形态**、仿真器自带兜底重算、**V3 设计启示清单** |
 | [数学建模方案](common/modeling/数学建模方案.md) | `common/modeling/` | 符号表、图模型、链路代价、**两套 QoS 合成与判定（唯一权威源）**、约束模型、代码映射 |
 | [感知口径与事件机制](common/perception/感知口径与事件机制.md) | `common/perception/` | 快照字段、事件类型与注入、时间窗口、游标口径、可行动过滤（防自激） |
+| [场景脚本特征梳理](common/simulator/场景脚本特征梳理.md) | `common/simulator/`（事实底座） | 拓扑三层结构、链路能力区间、业务类型与需求、**事件簇时间结构与密度**、两套 QoS 分叉、**资源争用真实形态**、仿真器自带兜底重算、V3 启示 |
 | [闭环状态机与收敛判据](common/control/闭环状态机与收敛判据.md) | `common/control/` | **epoch 状态机流程图**、合窗、下发闸门、实测校验与惩罚集、配置项、主循环伪代码 |
 | [拓扑构建与容量记账](common/algorithms/拓扑构建与容量记账.md) | `common/algorithms/topology/` | 建图规则、EXT001 剔除、params 只能从 `/links` 取、方向容量记账 |
 | [路径算法与取舍](common/algorithms/路径算法与取舍.md) | `common/algorithms/path/` | Yen K-最短、方案对比、候选过滤与排序、路径归一化 |

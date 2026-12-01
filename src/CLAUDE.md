@@ -94,8 +94,22 @@ agents：ops ← llm ；resource ← a2a + common.algorithms.flow ；a2a 仅 std
 ### 构图规则（`common/algorithms/topology/graph.py` `build_graph`）
 - 只收 `status=up` 链路 + `status=online` 节点；并行链路用 `nx.MultiGraph`（两点间可有多条 linkId 不同的边）。
 - **按 nodeId 显式剔除 `EXT001`**（合成外部引接点，非业务端点，`packetsFwd` 恒 0），避免 1Gbps 光纤被误当业务链路。
+- **按 nodeType 剔除 `air`**（`common/perception/snapshot.py` 的 `NON_RELAYABLE_NODE_TYPES`）：空中节点在仿真器里是**主机**，业务流只能在交换机间转发、主机只能作首/末锚点（`sim_src/netsim/openapi.py:1862-1864`）；路径里出现 air 会让 via 少一跳 → 提交被 1004「缺直连链路」拒。⚠️ 含 air 的路径**能过静态 QoS**（低带宽业务），所以静态过滤挡不住它，必须构图剔除。
 - 边属性携带 5 项链路参数 + `delay` 权重（K-最短路径用）。
 - **关键**：构图必须用 `get_links()` 的链路列表（带 params），不能用 `get_topology()["links"]`（不带 params，参数会全为 0）。
+
+### 路径下发的三条硬约束（实测确认，2026-11-30）
+仿真器除静态 QoS 外还校验三条，违反任一条都返回 1004（HTTP 409），**报错文案各不相同**：
+
+| 约束 | 报错 | 依据 |
+|---|---|---|
+| **首/末跳必须是两端主机的「主接入」链路** | `路径必须从入口交换机 sN 开始` | `sdncommon.py:267,311-313`（entry/exit = 主机**首条**接入链路）+ `ctrl.py:113-116` |
+| **相邻交换机必须直连**（via 不能缺跳） | `路径不合法，缺直连链路: sA-sB` | `ctrl.py:117-119` + `openapi.py:1831-1838` |
+| **主机不能作中间跳**（uav/air 都是主机） | `必经节点 X 不可中继` | `sdncommon.py:99-103` + `openapi.py:1862-1864` |
+
+**代码落点**：
+- **主接入约束（N0）**：仿真器把 flow 的入口/出口交换机钉死在两端主机**首条接入链路**上 → 一条 flow 的**两端接入链路被钉死**，只有中间段可选；主机的**第二条**接入链路对该 flow 不可用。`perception/snapshot.py` 的 `primary_access_of()` 由**已装路径**反推主接入（已装路径首/末跳即主接入），`flow/candidates.py` 据此过滤候选。**不用 `/links` 的返回顺序推主接入**——该接口按 labKey 排序（`openapi.py:206`），与场景文件顺序无关。
+- **并行链路（N2）**：`k_shortest.py` 折叠 MultiGraph 会压掉并行备路 → `topology/graph.py` 的 `node_path_link_options()` 还原每跳备选，`flow/candidates.py` 展开成「单跳替换」变体；并行边择优按**带宽够用优先、时延次之**（按时延最小会挑中窄边 → 静态 QoS 误杀）。
 
 ## 热路径：确定性算法 + LLM 冷路径
 

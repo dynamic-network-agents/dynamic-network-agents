@@ -68,7 +68,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **主环境：服务器 `root@121.43.114.121`（主机名 `netsim-dev`，Ubuntu 22.04.5 x86_64，4 vCPU / 7G 内存，已配 SSH 免密）。**
 自 2026-11-25 起，**仿真器、agent、baseline、work_bench 一律在服务器上跑**，本机只做编辑与经 SSH 隧道访问（`ssh -L 8000:127.0.0.1:8000 root@121.43.114.121` → `http://127.0.0.1:8000`）。不要在服务器上把 workbench 绑到 0.0.0.0。
 
-**备用环境：本机 Mac**（Apple Silicon，镜像 linux/amd64 靠 Rosetta 转译，慢且控制面易超时）。只用于离线单测和临时调试：`uv run pytest src/ tests/` 实测 71 passed / 7 skipped（仿真器不在线时集成/e2e 自动 skip）。
+**备用环境：本机 Mac**（Apple Silicon，镜像 linux/amd64 靠 Rosetta 转译，慢且控制面易超时）。只用于离线单测和临时调试：`uv run pytest src/ tests/` 实测 150 passed / 7 skipped（仿真器不在线时集成/e2e 自动 skip）。
 
 - 完整启动/停止 runbook：`simulator/README.md`（Linux x64 + 本机 Mac，端口表、就绪信号、日志噪音）、`mac-docker-trial/README.md`（Mac 实际路径：`docker compose -f mac-docker-trial/compose.local.yml ...`，OVS/Rosetta 说明）。
 
@@ -77,7 +77,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **路径是 flow 级不是 service 级**：`_flow_for(src,dst)` 按 src/dst IP 键控，同对 UAV 业务共用一条路径。API 不按 `category` 过滤，`background` 业务也可重路由。
 - **公开 API 无 `category` 字段**（自测核实）：test/background 分层只在内部 `/api/ctrl/v1/svc-meta`（需 ctrlToken，公开 token 拿不到）。业务详情仅含 `requirement`/`path`/`actual`（`qosMeet` 布尔）/`priority`/`status`。MVP 统一保护所有 running 业务，暂不区分 test/background。
 - **观测调用分两本账**：带 `X-Open-Token` → `llm_gateway_call_stat.log`（`GET /api/ctrl/v1/agent-calls` 读的就是它，即 agent 调用统计）；带 `X-Ctrl-Token` 或不带 → `llm_gateway_front_stat.log`。`/api/open/v1` 的 GET/POST 都接受 ctrl 令牌（`_auth_query`/`_auth`），所以工作台用 ctrl 令牌调公开接口可做到"语义不变、不进 agent 统计"。**唯一例外是改路径**：`path_event_stat.log` 硬编码 `source='agent'`，任何令牌都躲不开，只能靠 `WORKBENCH_ALLOW_REPATH=0` 关闭（详见 `docs/work_bench/B03_Workbench_端口令牌与服务器部署.md`）。
-- **`/topology` 的 links 不带 `params`**：链路 5 项 QoS 参数只出现在 `GET /links` 列表；构图必须用 `get_links()` 而非 `get_topology()["links"]`，否则参数全为 0。
+- **`/topology` 的 links 不带 `params`**：链路 5 项 QoS 参数只出现在 `GET /links` 列表；构图必须用 `get_links()` 而非 `get_topology()["links"]`，否则参数全为 0。**且 `/links` 的顺序是按 labKey 排序的**（`openapi.py:206`），**不能**用它推导"主接入链路"。
+- **路径下发的三条硬约束**（2026-11-30 服务器实测，报错文案可区分失败原因）：**① 首/末跳必须是两端主机的「首条接入链路」**（否则 `路径必须从入口交换机 sN 开始`；`sdncommon.py:267,311-313` + `ctrl.py:113-116`）→ **一条 flow 的两端接入链路被钉死**，只有中间段可选；**② 相邻交换机必须直连**（否则 `路径不合法，缺直连链路: sA-sB`）；**③ 主机不能作中间跳**（uav/air 都是主机，`sdncommon.py:99-103`、`openapi.py:1862-1864`）→ **air 不能出现在业务路径中间**。
+- **air 是装饰 + 空扰动源**（实测）：uav/air 同为主机，air 不能中继、全库 0 条业务路径经过它、从不被 `node_offline` 选中；但**发布件生成器会把 air 写进备选路径**（全库 14 条，都在 pathNo 2/3），且这些路径**能过静态 QoS**（低带宽业务）→ 提交被 1004「缺直连链路」拒。⇒ 构图按 nodeType 剔除 air。
 - **`node_move` 当前是失效的**：两处缺陷——脚本 `attrs` 用 `fromX/fromY/toX/toY`，而 `_move_start` 读 `from`/`to` 对象（不匹配→零位移）；`conf/linkTypes.json` 缺 `losMeters`（读作 0→"无 LOS，移动被忽略"）。`conf/` 从宿主机 bind-mount，所以修复要改 `simulator/conf/linkTypes.json`。
 - **EXT001 不是业务端点**：它是合成的"外部引接点"（1Gbps 光纤连第一个地面节点），满足实验模型，标准业务路径永不穿越它，`packetsFwd` 恒为 0。`gateway.json` 的 `extraLinkIds` 是**并行链路 labKey→linkId 稳定 ID 映射**，不是"排除表"；EXT001 按 nodeId（`EXT001`）剔除。
 - **`eval/.env` 有真实密钥与过期路径**：含 `LLM_API_KEY`、`LITELLM_MASTER_KEY`（勿入代码），且 `DEPLOY_*_HOST` 指向 `/Users/cc/freelancer/feature/env-sim/simulator`（不存在），本地跑 eval 前要改成本仓库的 `simulator/`。
@@ -109,6 +111,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 权威接口/使用（发布件）：`docs/competition_desc/仿真软件接口.md`、`docs/competition_desc/仿真环境使用说明.md`。
 - **总体框架与边界**：`docs/architecture/总体框架.md`（分层/依赖/两条闭环）、`docs/architecture/模块边界与依赖方向.md`、`docs/architecture/baseline与agents的共享与对比.md`、`docs/architecture/算法边界与停止条件.md`。
 - 已核实的决策/实现细节（错误码、事件注入、镜像内代码位置）：`docs/common/simulator/接口清单与语义.md`。
+- **仿真脚本侧特征（事实底座）**：`docs/common/simulator/场景脚本特征梳理.md`（拓扑三层结构与分簇、链路能力区间、业务类型与需求、**事件簇时间结构与密度实测**、两套 QoS 分叉、资源争用形态、仿真器自带兜底重算、V3 启示）。
 - 数学建模（可实施版，公式对齐仿真器口径，**两套 QoS 唯一权威源**）：`docs/common/modeling/数学建模方案.md`；最小化工程任务清单：`docs/task_split/mini_run_task.md`。
 - 算法规格：`docs/common/algorithms/`（拓扑构建与容量记账 / 路径算法与取舍 / flow级联合选路 / 扩展指引）。
 - 闭环与感知：`docs/common/control/闭环状态机与收敛判据.md`、`docs/common/perception/感知口径与事件机制.md`。
