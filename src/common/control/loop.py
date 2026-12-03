@@ -4,9 +4,15 @@
 
 **一个 epoch = 一次冻结快照 + 一次规划 + 一个下发批 + 一次校验。**
 
-1. **触发**：只认可行动事件（链路状态/参数变化、节点上下线、业务状态变为非 running），
-   **忽略自己下发产生的 `service_state_changed(pathChanged=true, status=running)`**，
-   否则 POST → 事件 → 重规划 → POST 会自激成死循环（过滤见 `event_source.py`）。
+1. **触发**（两条路径，都经过合窗）：
+   - **事件触发（边沿）**：只认可行动事件（链路状态/参数变化、节点上下线、业务状态变为
+     非 running），**忽略自己下发产生的 `service_state_changed(pathChanged=true, status=running)`**，
+     否则 POST → 事件 → 重规划 → POST 会自激成死循环（过滤见 `events.py`）；
+   - **对账触发（水平，方案 1）**：每 `reconcile_interval_s` 查一次 running 业务列表，凡是
+     「running 但尚未被规划过」的 flow（新业务、启动顺序导致漏规划、进程重启后的存量业务）
+     都触发一次规划。不依赖事件是否到达或是否被跳过。
+   - **安静窗口（方案 2）**：running 业务集合变化后，必须连续静止 `running_settle_s` 才规划，
+     避免在业务陆续启动时规划。running 为空时不判收敛，继续等待。
    事件成簇到达时先合窗（`event_coalesce_s`）再规划，避免一条事件簇触发多次全量规划。
 2. **规划是纯函数、下发是增量**：同一快照重算结果完全一致（快照见 `snapshot.py`）；
    下发闸门（修复 / Δmin）见 `dispatch_gate.py`，只有「路径失效」（修复）或
@@ -19,29 +25,57 @@
 5. **静默期**：收敛后只做低频心跳（`heartbeat_interval_s`），且只对**上一轮预测达标**
    的 flow 检查 —— 物理上救不回来的 flow（F1/F2）不参与判据，否则永远不收敛。
 
-本文件只保留「状态机 + epoch 编排」；感知（`event_source` / `snapshot`）、
-闸门（`dispatch_gate`）、裁决（`verifier`）各自独立成模块。
+**本文件只保留「相位状态机 + epoch 编排」**；其余各有归属：
+
+| 关注点 | 归属 |
+|---|---|
+| 感知（事件流 / 冻结快照） | `perception/events.py`、`perception/snapshot.py` |
+| 触发标志与计时（合窗 / 心跳 / 强制） | `control/triggers.py::TriggerTracker` |
+| 对账与安静窗口 | `control/reconcile.py::ReconcileTracker` |
+| 下发批执行（防抖 / 中止 / 方向 / POST） | `control/dispatcher.py::BatchDispatcher` |
+| 下发闸门 | `control/dispatch_gate.py` |
+| 实测校验与惩罚集 | `control/verifier.py` |
+| 规划 | `algorithms/flow/planner.py` |
 """
 from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
-import networkx as nx
-
-from common.algorithms.flow.planner import PlanConfig, plan, predicted_compliance
-from common.simulator.client import SimulatorClient
-from common.simulator.executor import PathExecutor
+from common.algorithms.flow.planner import FlowPlan, PlanConfig, plan, predicted_compliance
+from common.control.config import (
+    ConvergenceConfig,
+    DispatchConfig,
+    OrchestratorConfig,
+    PerceptionConfig,
+    StartupConfig,
+)
+from common.control.dispatcher import BatchDispatcher, oriented_path
 from common.control.dispatch_gate import DispatchBatch, build_dispatch_batch
+from common.control.reconcile import ReconcileTracker
+from common.control.triggers import TriggerTracker
+from common.control.verifier import PathVerifier
+from common.modeling.flow import FlowKey, service_is_test
+from common.observability.flow_report import flow_plan_report, flow_state_report
 from common.perception.events import EventSource
-from common.perception.snapshot import SnapshotSource
-from common.control.verifier import PathVerifier, VerifyOutcome
-from common.modeling.flow import FlowKey
+from common.perception.snapshot import NetworkSnapshot, SnapshotSource
+from common.simulator.client import SimulatorClient
 
 log = logging.getLogger("reroute_loop")
+
+__all__ = [
+    "ConvergenceConfig",
+    "DispatchConfig",
+    "Orchestrator",
+    "OrchestratorConfig",
+    "PerceptionConfig",
+    "Phase",
+    "StartupConfig",
+    "Trigger",
+    "oriented_path",
+]
 
 
 class Phase(Enum):
@@ -50,29 +84,28 @@ class Phase(Enum):
     VERIFYING = "verifying"  # 采样比较「预测 vs 实测」
 
 
-@dataclass
-class OrchestratorConfig:
-    # —— 感知 ——
-    candidate_path_count: int = 30         # 每 flow 的候选路径条数（K-最短）
-    poll_interval_s: float = 1.0           # 主循环轮询间隔
-    event_page_limit: int = 100            # 事件分页大小
-    excluded_link_ids: set[str] = field(default_factory=set)  # 构图剔除的链路
-    excluded_node_ids: set[str] = field(default_factory=set)  # 构图剔除的节点（如 EXT001）
-    link_cost_weights: dict[str, float] | None = None         # 链路代价权重（排序用）
-    bandwidth_headroom: float = 0.2        # 摆放裕度 ρ（与 utilization_limit 是两个阈值）
-    # —— 下发闸门 ——
-    min_gain_threshold: float = 2.0        # Δmin：优先级加权收益门槛（单位 Σ2^priority，2^1 为最小）
-    min_switch_interval_s: float = 10.0    # 同一 flow 两次改路的最小间隔（防抖）
-    batch_pace_s: float = 0.1              # 批内 POST 间隔（≈10 次/秒）
-    max_batches_per_run: int = 60          # 全场下发批次上限（防"没有尽头"）
-    # —— 收敛与节流（建议值，留作实验标定）——
-    batch_settle_s: float = 10.0           # 批后静置时长
-    verify_window_count: int = 5           # 校验采样窗数（1s 一窗）
-    verify_required_votes: int = 3         # 判定达标/失配所需的票数
-    corrective_round_limit: int = 1        # 每个 epoch 允许的有界纠正轮数
-    event_coalesce_s: float = 3.0          # 事件合窗：最后一个可行动事件静默多久才规划
-    heartbeat_interval_s: float = 60.0     # 静默期心跳间隔
-    skip_history: bool = True              # 启动时用服务器 tsUs 初始化事件游标，跳过历史事件
+class Trigger(Enum):
+    """IDLE 阶段开新 epoch 的触发原因（判定顺序即优先级）。"""
+
+    FORCED = "forced"        # 显式 force / 批内被新事件中止
+    EVENT = "event"          # 可行动事件合窗到期
+    RECONCILE = "reconcile"  # 对账：running 但未规划的 flow
+    HEARTBEAT = "heartbeat"  # 静默期心跳命中实测违约
+
+
+def _measured_of(services: list) -> tuple[int, int]:
+    """一组业务的实测达标计数 (达标数, 有实测数据的业务数)。
+
+    没有实测数据（`actual` 为空或 `qos_meet` 未给出）的不计入分母。
+    """
+    met = total = 0
+    for service in services:
+        actual = getattr(service, "actual", None)
+        if actual is None or actual.qos_meet is None:
+            continue
+        total += 1
+        met += 1 if actual.qos_meet else 0
+    return met, total
 
 
 class Orchestrator:
@@ -88,34 +121,48 @@ class Orchestrator:
     ):
         self.client = client
         self.config = config
-        self.executor = PathExecutor(client)
         self._clock = clock
         self._sleep = sleep
         # —— 感知与裁决组件（各自持有自己的状态）——
         self.events = EventSource(
-            client, page_limit=config.event_page_limit, skip_history=config.skip_history,
+            client,
+            page_limit=config.perception.event_page_limit,
+            skip_history=config.perception.skip_history,
         )
         self.snapshots = SnapshotSource(
             client,
-            excluded_link_ids=config.excluded_link_ids,
-            excluded_node_ids=config.excluded_node_ids,
+            excluded_link_ids=config.perception.excluded_link_ids,
+            excluded_node_ids=config.perception.excluded_node_ids,
         )
         self.verifier = PathVerifier(
             client,
-            window_count=config.verify_window_count,
-            required_votes=config.verify_required_votes,
-            corrective_round_limit=config.corrective_round_limit,
+            window_count=config.convergence.verify_window_count,
+            required_votes=config.convergence.verify_required_votes,
+            corrective_round_limit=config.convergence.corrective_round_limit,
+        )
+        # —— 协作对象（各自状态自持）——
+        self.triggers = TriggerTracker(
+            coalesce_s=config.convergence.event_coalesce_s,
+            heartbeat_interval_s=config.convergence.heartbeat_interval_s,
+        )
+        self.reconcile = ReconcileTracker(
+            self.snapshots,
+            interval_s=config.startup.reconcile_interval_s,
+            settle_s=config.startup.running_settle_s,
+        )
+        self.dispatcher = BatchDispatcher(
+            client,
+            self.events,
+            min_switch_interval_s=config.dispatch.min_switch_interval_s,
+            pace_s=config.dispatch.batch_pace_s,
+            clock=clock,
+            sleep=sleep,
+            on_abort=self.triggers.request_epoch,
         )
         # —— 状态机 ——
         self.phase = Phase.IDLE
         self._settle_deadline = 0.0
-        self._force_epoch = False
         self.batch_count = 0
-        # —— 跨 epoch 节流 ——
-        self._last_actionable = 0.0
-        self._pending_actionable = False
-        self._last_heartbeat = 0.0
-        self._last_switch: dict[FlowKey, float] = {}
 
     # ------------------------------------------------------------------ 主循环
     def step(self, force: bool = False) -> int:
@@ -123,15 +170,16 @@ class Orchestrator:
         actionable = self.events.poll_actionable()
         now = self._clock()
         if actionable:
-            self._last_actionable = now
-            self._pending_actionable = True
+            self.triggers.note_actionable(now)
             if self.phase is Phase.SETTLING:
                 log.warning(
                     "静置期内收到 %d 个可行动事件，中止本批并重开 epoch", len(actionable),
                 )
                 self.phase = Phase.IDLE
-                self._force_epoch = True
+                self.triggers.request_epoch()
                 return 0
+
+        self.reconcile.observe(now)
 
         if self.phase is Phase.SETTLING:
             if now < self._settle_deadline:
@@ -143,33 +191,61 @@ class Orchestrator:
             return self._verify(now)
 
         # IDLE：决定要不要开新 epoch
-        if force or self._force_epoch:
-            self._force_epoch = False
-            self._pending_actionable = False
+        trigger = self._epoch_trigger(now, force)
+        if trigger is None:
+            return 0
+        return self._start_epoch(trigger)
+
+    # ------------------------------------------------------------------ 触发判定
+    def _epoch_trigger(self, now: float, force: bool) -> Trigger | None:
+        """IDLE 阶段的触发判定：返回触发原因（None = 本轮不动网）。
+
+        判定顺序即优先级：**强制 > 事件合窗 > 对账 > 心跳**。
+
+        心跳分支在此**更新心跳计时并做一次实测探测**（无论是否命中违规）——
+        心跳是「按间隔探测」，不是「命中才探测」。
+        """
+        if force or self.triggers.force_epoch:
+            return Trigger.FORCED
+        if self.triggers.event_ready(now):
+            return Trigger.EVENT
+        if (self.reconcile.due(now)
+                and now - self.triggers.last_actionable >= self.config.convergence.event_coalesce_s):
+            return Trigger.RECONCILE
+        if self.triggers.heartbeat_due(now):
+            if self.verifier.heartbeat_violation():
+                return Trigger.HEARTBEAT
+        return None
+
+    def _start_epoch(self, trigger: Trigger) -> int:
+        """按触发原因开一个新 epoch（先清理该触发对应的状态，再跑 epoch）。"""
+        if trigger is Trigger.FORCED:
+            log.info("强制开新 epoch")
+            self.triggers.consume_force()
+            self.triggers.clear_pending()
+            # 纠正轮状态沿用（上一轮校验要求纠正）
             return self._run_epoch(corrective=self.verifier.corrective_pending)
-        if self._pending_actionable and now - self._last_actionable >= self.config.event_coalesce_s:
-            self._pending_actionable = False
+        if trigger is Trigger.EVENT:
+            log.info("事件合窗命中：%d 个可行动事件，开新 epoch", len(self.events.poll_actionable()))
+            self.triggers.clear_pending()
             self.verifier.reset_correction()
             return self._run_epoch()
-        if now - self._last_heartbeat >= self.config.heartbeat_interval_s:
-            self._last_heartbeat = now
-            if self.verifier.heartbeat_violation():
-                log.info("心跳命中：上一轮预测达标的 flow 出现实测违约，开新 epoch")
-                self.verifier.reset_correction()
-                return self._run_epoch()
-        return 0
+        if trigger is Trigger.RECONCILE:
+            log.info(
+                "对账命中：%d 条 running flow 尚未规划，开新 epoch",
+                len(self.reconcile.uncovered_flows()),
+            )
+            self.verifier.reset_correction()
+            return self._run_epoch()
+        # Trigger.HEARTBEAT
+        log.info("心跳命中：上一轮预测达标的 flow 出现实测违约，开新 epoch")
+        self.verifier.reset_correction()
+        return self._run_epoch()
 
     def run(self) -> None:
-        log.info("reroute_loop 启动，轮询间隔 %.1fs", self.config.poll_interval_s)
-        # 首轮强制规划一次：skip_history 会跳过启动前的历史事件，不能指望
-        # 靠事件触发首次规划。
-        try:
-            self.step(force=True)
-        except KeyboardInterrupt:
-            log.info("收到中断，退出")
-            return
-        except Exception as e:  # noqa: BLE001
-            log.error("首轮规划异常: %s", e)
+        log.info("reroute_loop 启动，轮询间隔 %.1fs", self.config.perception.poll_interval_s)
+        # 不做启动时的强制首轮规划：业务可能尚未 running，首轮会规划空集并误判收敛。
+        # 首轮由对账触发（见 `ReconcileTracker.due`）：业务 running 且集合静止后才规划。
         while True:
             try:
                 self.step()
@@ -178,46 +254,36 @@ class Orchestrator:
                 break
             except Exception as e:  # noqa: BLE001
                 log.error("step 异常: %s", e)
-            self._sleep(self.config.poll_interval_s)
+            self._sleep(self.config.perception.poll_interval_s)
 
     # ------------------------------------------------------------------ epoch
     def _run_epoch(self, corrective: bool = False) -> int:
         """冻结快照 → 规划 → 过闸门 → 下发批（可能为空 = 收敛，不动网）。"""
-        if self.batch_count >= self.config.max_batches_per_run:
+        if self.batch_count >= self.config.dispatch.max_batches_per_run:
             log.warning(
                 "已达全场批次预算 %d，停止主动优化（仅保留事件触发的修复）",
-                self.config.max_batches_per_run,
+                self.config.dispatch.max_batches_per_run,
             )
             return 0
 
         snapshot = self.snapshots.fetch()
+        self._log_snapshot(snapshot)
+        self.reconcile.mark_planned(snapshot.flows)
         self.verifier.set_test_scope(snapshot.test_service_flow)
-        plan_config = PlanConfig(
-            candidate_path_count=self.config.candidate_path_count,
-            bandwidth_headroom=self.config.bandwidth_headroom,
-            link_cost_weights=self.config.link_cost_weights,
-            excluded_paths=self.verifier.penalized_paths,
-        )
-        plans = plan(
-            snapshot.flows, snapshot.graph, plan_config, snapshot.primary_access,
-        )
-        predicted = predicted_compliance(plans, snapshot.graph, plan_config)
-        batch = build_dispatch_batch(
-            plans, snapshot.current_paths, snapshot.graph, plan_config,
-            min_gain=self.config.min_gain_threshold,
-            restrict_to_keys=set(self.verifier.penalized_paths) if corrective else None,
-        )
+        plans, predicted, batch = self._plan_batch(snapshot, corrective)
 
         if not batch.entries:
             log.info(
                 "epoch 收敛：changed=%d repair=%d Δscore=%.1f (Δmin=%.1f)，不下发",
                 len(batch.changed), len(batch.repairs), batch.score_gain,
-                self.config.min_gain_threshold,
+                self.config.dispatch.min_gain_threshold,
             )
             self.phase = Phase.IDLE
             return 0
 
-        applied, applied_keys = self._dispatch(batch, snapshot.graph)
+        applied, applied_keys = self.dispatcher.dispatch(
+            batch, snapshot.graph, snapshot.current_paths,
+        )
         if applied == 0:
             self.phase = Phase.IDLE
             return 0
@@ -225,63 +291,116 @@ class Orchestrator:
         self.verifier.record_dispatch(plans, predicted, applied_keys)
         self.batch_count += 1
         self.phase = Phase.SETTLING
-        self._settle_deadline = self._clock() + self.config.batch_settle_s
+        self._settle_deadline = self._clock() + self.config.convergence.batch_settle_s
         log.info(
             "epoch 下发 %d/%d 条 flow（repair=%d, Δscore=%.1f），静置 %.1fs 后校验",
             applied, len(batch.entries), len(batch.repairs), batch.score_gain,
-            self.config.batch_settle_s,
+            self.config.convergence.batch_settle_s,
         )
         return applied
 
-    def _dispatch(self, batch: DispatchBatch, graph: nx.MultiGraph) -> tuple[int, list[FlowKey]]:
-        """执行一个下发批：防抖 → 逐条 POST（批内不重算，新事件即中止）。"""
-        applied = 0
-        applied_keys: list[FlowKey] = []
-        for key, plan_item in batch.entries:
-            if not plan_item.path:
-                continue
-            last = self._last_switch.get(key)
-            if last is not None and self._clock() - last < self.config.min_switch_interval_s:
-                log.debug("flow %s 防抖中，跳过", key)
-                continue
-            if applied and self.events.poll_actionable():
-                log.warning("批内收到新事件，中止剩余 %d 条下发", len(batch.entries) - applied)
-                self._force_epoch = True
-                break
-            # flow_key 是无序端点对；下发按该业务自身的 src→dst 方向
-            representative = plan_item.services[0]
-            link_ids = (
-                plan_item.path
-                if representative.src_node_id == key[0]
-                else list(reversed(plan_item.path))
+    def _plan_batch(
+        self, snapshot: NetworkSnapshot, corrective: bool,
+    ) -> tuple[dict[FlowKey, FlowPlan], dict[FlowKey, bool], DispatchBatch]:
+        """规划 + 过闸门 → (plans, predicted, batch)。
+
+        规划是纯函数（同一快照重算同结果）；下发是增量——闸门在
+        `dispatch_gate.build_dispatch_batch`。
+        """
+        plan_config = PlanConfig(
+            candidate_path_count=self.config.perception.candidate_path_count,
+            bandwidth_headroom=self.config.perception.bandwidth_headroom,
+            link_cost_weights=self.config.perception.link_cost_weights,
+            excluded_paths=self.verifier.penalized_paths,
+        )
+        plans = plan(
+            snapshot.flows, snapshot.graph, plan_config, snapshot.primary_access,
+        )
+        predicted = predicted_compliance(plans, snapshot.graph, plan_config)
+        self._log_plan(plans, predicted)
+        batch = build_dispatch_batch(
+            plans, snapshot.current_paths, snapshot.graph, plan_config,
+            min_gain=self.config.dispatch.min_gain_threshold,
+            restrict_to_keys=set(self.verifier.penalized_paths) if corrective else None,
+        )
+        return plans, predicted, batch
+
+    # ------------------------------------------------------------------ 日志
+    def _log_snapshot(self, snapshot: NetworkSnapshot) -> None:
+        """epoch 开始：把「仿真器现状」逐 flow 落到日志。
+
+        每行含：flow 键、service 清单（**含 test / background 标记**与优先级）、
+        现状路径、实测达标 n-of-m。
+        """
+        services = [s for svcs in snapshot.flows.values() for s in svcs]
+        test_count = sum(1 for s in services if service_is_test(s))
+        log.info(
+            "epoch 快照：flow=%d 业务=%d（test=%d background=%d）",
+            len(snapshot.flows), len(services), test_count, len(services) - test_count,
+            extra={
+                "epoch_flow_count": len(snapshot.flows),
+                "epoch_service_count": len(services),
+                "epoch_test_service_count": test_count,
+                "epoch_background_service_count": len(services) - test_count,
+            },
+        )
+        for key in sorted(snapshot.flows):
+            svcs = snapshot.flows[key]
+            report = flow_state_report(
+                key,
+                [
+                    {
+                        "id": s.service_id,
+                        "kind": "test" if service_is_test(s) else "background",
+                        "priority": s.priority,
+                    }
+                    for s in svcs
+                ],
+                snapshot.current_paths.get(key, []),
+                _measured_of(svcs),
             )
-            try:
-                result = self.executor.execute(
-                    representative.service_id, representative.src_node_id,
-                    representative.dst_node_id, link_ids, graph=graph,
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning("flow %s 下发失败，中止本批: %s", key, e)
-                break
-            self._last_switch[key] = self._clock()
-            applied += 1
-            applied_keys.append(key)
-            log.info(
-                "flow %s 重路由 -> %s: %s", key, representative.service_id, result.get("result"),
+            log.info(report.line, extra=report.extra)
+
+    def _log_plan(
+        self, plans: dict[FlowKey, FlowPlan], predicted: dict[FlowKey, bool],
+    ) -> None:
+        """规划完成：分类分布 + 逐 flow 的决策结果。"""
+        class_counts: dict[str, int] = {}
+        for plan_item in plans.values():
+            name = plan_item.flow_class.value
+            class_counts[name] = class_counts.get(name, 0) + 1
+        ok = sum(1 for value in predicted.values() if value)
+        log.info(
+            "规划完成：flow=%d 预测达标=%d 分类分布=%s",
+            len(plans), ok, class_counts,
+            extra={
+                "plan_flow_count": len(plans),
+                "plan_predicted_ok": ok,
+                "plan_class_counts": class_counts,
+            },
+        )
+        for key in sorted(plans):
+            plan_item = plans[key]
+            report = flow_plan_report(
+                key,
+                plan_item.flow_class.value,
+                plan_item.weight,
+                len(plan_item.candidates),
+                plan_item.path,
+                predicted.get(key, False),
+                plan_item.degraded,
             )
-            if self.config.batch_pace_s > 0:
-                self._sleep(self.config.batch_pace_s)
-        return applied, applied_keys
+            log.info(report.line, extra=report.extra)
 
     # ------------------------------------------------------------------ 校验
     def _verify(self, now: float) -> int:
         """采样期满则裁决：失配进惩罚集并（有轮次时）重开纠正 epoch。"""
-        outcome: VerifyOutcome | None = self.verifier.verify(now)
+        outcome = self.verifier.verify(now)
         if outcome is None:
             return 0
         self.phase = Phase.IDLE
         if outcome.corrective_round:
-            self._force_epoch = True
+            self.triggers.request_epoch()
             log.info(
                 "校验失配 %d 个 flow（%s），进入第 %d 轮纠正",
                 len(outcome.mismatches), outcome.mismatches, outcome.corrective_round,

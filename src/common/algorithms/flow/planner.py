@@ -8,8 +8,8 @@
 - F2：接入链路 test 放得下、test+background 超容（背景诱因，接入段实际硬失败，牺牲）
 - F3：可行（正常分配）
 
-分配顺序：F3 按权重降序先占位（高优先级先）；纯背景 flow 后填位（least-contention）；
-F1/F2 只给一条静态可行路径（不投入容量优化）。
+分配顺序：F3 按权重降序先占位（高优先级先，方案 A：选最空的路径）；纯背景 flow 后填位，
+F1/F2 只给一条静态可行路径（方案 B：紧凑装箱，选刚好合适的窄路径，把宽链路留给 test）。
 
 **规划器是纯函数**：输出只取决于 `(flows, graph, config)`，不看"当前已装路径"。
 这样同一份快照重算两次必然得到同一结果；闭环把"要不要下发"交给调用方的
@@ -18,11 +18,12 @@ F1/F2 只给一条静态可行路径（不投入容量优化）。
 因此不采用。
 
 模块分工（实现细节见各子模块）：
-- `flow_models.py`：数据模型（`FlowClass` / `FlowPlan` / `PlanConfig` / `CapacityState`）
-- `flow_classification.py`：F1/F2/F3 分类
-- `flow_candidates.py`：路径归一化 + K-最短候选生成
-- `flow_scoring.py`：达标判定与优先级加权评分
-- `flow_placement.py`：两阶段贪心放置 + 局部搜索
+- `models.py`：规划域纯模型（`FlowClass` / `FlowPlan` / `PlanConfig`）
+- `ledger.py`：规划期容量账本（`CapacityState`）
+- `classification.py`：F1/F2/F3 分类（按端点接入链路方向需求）
+- `candidates.py`：路径归一化 + K-最短候选生成
+- `scoring.py`：达标判定与优先级加权评分
+- `placement.py`：两阶段贪心放置 + 局部搜索
 """
 from __future__ import annotations
 
@@ -31,18 +32,18 @@ import logging
 
 from common.algorithms.flow.candidates import candidate_paths, normalize_path
 from common.algorithms.flow.classification import (
+    UavDemand,
     classify_flow,
     per_uav_demand,
     uav_access_links,
 )
+from common.algorithms.flow.ledger import CapacityState
 from common.algorithms.flow.models import (
-    CapacityState,
     FlowClass,
     FlowPlan,
     PlanConfig,
-    UavDemand,
 )
-from common.algorithms.flow.placement import local_search, place_flow
+from common.algorithms.flow.placement import local_search, place_flow, placement_order
 from common.algorithms.flow.scoring import (
     flow_meets_utilization,
     predicted_compliance,
@@ -133,22 +134,23 @@ def plan(
     # 容量取自图上的运行期 bandwidth_bps（来自 get_links()），不是 linkTypes.json 标称值；
     # 仿真器 >1000Mbps 会封顶（sim_src/netsim/sdncommon.py 的 _bw_mbit）。
     state = CapacityState.from_graph(graph)
-    # 放置顺序 = 谁能先占位：
-    #   1) flow_class.hard 升序 → F3(可行) 先放，F1/F2(物理无解) 最后放；
-    #   2) -weight 降序 → 优先级加权高的 test flow 先占（weight=Σ2^priority，只算 test）；
-    #   3) 带宽降序 → 同权重时大块先安置，剩下的小块更容易被别的 flow 用上。
-    placement_order = sorted(
-        plans.values(),
-        key=lambda p: (p.flow_class.hard, -p.weight, p.requirement.bandwidth_bps),
-    )
-    for flow_plan in placement_order:
-        # place_flow：F3 test flow 取「第一条方向容量装得下」的候选，都装不下则
-        # 退化到最便宜的静态可行路径并打 degraded；F1/F2 与纯背景 flow 走
-        # least-contention（挑自身方向利用率最小的，尽量不挤占 test 链路）。
+    # 放置顺序 = 谁能先占位（见 `placement_order`：硬失败最后、权重高的先占、同权重大块先放）
+    for flow_plan in placement_order(plans):
+        # place_flow：F3 test flow 取「装得下」的候选里叠加后利用率最低者（方案 A），
+        # 都装不下则取利用率最低者并打 degraded；F1/F2 与纯背景 flow 取「装得下」的
+        # 候选里利用率最高者（方案 B，紧凑装箱），都装不下则取利用率最低者。
         chosen = place_flow(flow_plan, state, cfg)
         if chosen is None:
+            log.warning("flow %s 没有可用候选路径, 不放置", flow_plan.flow_key)
             continue          # 连静态可行候选都没有 → 该 flow 不分配路径
+
         flow_plan.path = chosen
+        # 逐 flow 的放置结果由闭环的「规划完成」块统一打（见 `control/loop.py`），
+        # 这里降为 DEBUG，避免同一信息打两遍。
+        log.debug(
+            "flow %s 放置路径 %s%s",
+            flow_plan.flow_key, chosen, "（退化）" if flow_plan.degraded else "",
+        )
         # 把该 flow 的方向需求（按业务**求和**、按方向记账）累加进账本，
         # 后面的 flow 就自动避开已被占用的链路方向。
         state.add(state.demand(flow_plan.services, chosen, flow_plan.flow_key[0]))

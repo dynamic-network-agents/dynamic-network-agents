@@ -2,23 +2,29 @@
 
 统一处理响应包络 {code,msg,data}、超时重试（X-Retry-Of）、频控退避（1005）、
 提交类幂等（requestId）。只做 HTTP 层，返回 data 原文；解析交给 math_modeling。
+
+结构：`_send`（发一次 HTTP）→ `_decode`（解析包络）→ `_request`（重试/退避/抛错），
+查询类方法只负责拼查询参数。
 """
 from __future__ import annotations
 
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 import requests
 import logging
 
 log = logging.getLogger("SimulatorClient")
 
+#: 频控错误码：退避后重试（见官方接口文档「响应包络」）。
+_RATE_LIMIT_CODE = 1005
+
 
 class SimulatorError(Exception):
     """仿真器返回非 0 错误码。"""
 
-    def __init__(self, code: int, msg: str, envelope: Optional[dict] = None):
+    def __init__(self, code: int, msg: str, envelope: dict | None = None):
         self.code = code
         self.msg = msg
         self.envelope = envelope
@@ -47,7 +53,7 @@ class SimulatorClient:
         log.info("SimulatorClient base_url=%s", self.base_url)
 
     # ------------------------------------------------------------------ 基础
-    def _headers(self, retry_of: Optional[str] = None) -> dict[str, str]:
+    def _headers(self, retry_of: str | None = None) -> dict[str, str]:
         h = {"X-Open-Token": self.token}
         if self.agent_id:
             h["X-Agent-Id"] = self.agent_id
@@ -63,25 +69,57 @@ class SimulatorClient:
         self._req_seq += 1
         return f"{prefix}-{ts}-{seq:03d}"
 
+    @staticmethod
+    def _params(**kwargs: Any) -> dict:
+        """拼查询参数：**值为 None 的不传**；其余按原样带上（可为空字典）。"""
+        return {k: v for k, v in kwargs.items() if v is not None}
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+        retry_of: str | None = None,
+    ) -> requests.Response:
+        """发一次 HTTP 请求（不重试）。"""
+        return requests.request(
+            method,
+            url,
+            headers=self._headers(retry_of),
+            params=params,
+            json=json,
+            timeout=self.timeout,
+        )
+
+    def _decode(self, resp: requests.Response) -> dict:
+        """解析响应包络 {code,msg,data}；非 JSON 响应抛 `SimulatorError`。"""
+        try:
+            envelope = resp.json()
+        except ValueError:
+            raise SimulatorError(2000, f"非 JSON 响应: {resp.status_code}") from None
+
+        # 包络自带仿真器时钟快照（time/tsUs，见接口文档「响应包络」），
+        # 只返回 data 会丢掉它，这里留一份供时间对齐用。
+        self.last_ts_us = int(envelope.get("tsUs") or 0)
+        return envelope
+
     def _request(
         self,
         method: str,
         path: str,
         *,
-        json: Optional[dict] = None,
-        params: Optional[dict] = None,
-        retry_of: Optional[str] = None,
+        json: dict | None = None,
+        params: dict | None = None,
+        retry_of: str | None = None,
     ) -> Any:
+        """发请求 + 处理包络：超时重传、频控退避、错误码抛 `SimulatorError`。"""
         url = self.base_url + path
         for attempt in range(self.max_retries + 1):
             try:
-                resp = requests.request(
-                    method,
-                    url,
-                    headers=self._headers(retry_of),
-                    params=params,
-                    json=json,
-                    timeout=self.timeout,
+                resp = self._send(
+                    method, url, json=json, params=params, retry_of=retry_of,
                 )
             except requests.Timeout:
                 # 超时重传：带上 X-Retry-Of 关联原请求
@@ -93,80 +131,60 @@ class SimulatorClient:
             except requests.RequestException as exc:
                 raise SimulatorError(2000, f"连接失败: {exc}") from exc
 
-            try:
-                envelope = resp.json()
-            except ValueError:
-                raise SimulatorError(2000, f"非 JSON 响应: {resp.status_code}") from None
-
-            # 包络自带仿真器时钟快照（time/tsUs，见接口文档「响应包络」），
-            # 只返回 data 会丢掉它，这里留一份供时间对齐用。
-            self.last_ts_us = int(envelope.get("tsUs") or 0)
+            envelope = self._decode(resp)
             code = envelope.get("code")
             if code == 0:
                 return envelope.get("data")
-            if code == 1005:  # 频控：退避重试
-                if attempt < self.max_retries:
-                    time.sleep(self.backoff_base * (2 ** attempt))
-                    continue
+            if code == _RATE_LIMIT_CODE and attempt < self.max_retries:
+                time.sleep(self.backoff_base * (2 ** attempt))
+                continue
             raise SimulatorError(code, envelope.get("msg", ""), envelope)
 
-        raise SimulatorError(1005, "频控重试次数耗尽")
+        raise SimulatorError(_RATE_LIMIT_CODE, "频控重试次数耗尽")
 
     # ------------------------------------------------------------------ 查询
-    def get_topology(self, type: Optional[str] = None) -> dict:
+    def get_topology(self, type: str | None = None) -> dict:
         params = {"type": type} if type else None
         return self._request("GET", "/topology", params=params)
 
     def get_nodes(
-        self, type: Optional[str] = None, status: Optional[str] = None,
-        page: Optional[int] = None, size: Optional[int] = None,
+        self,
+        type: str | None = None,
+        status: str | None = None,
+        page: int | None = None,
+        size: int | None = None,
     ) -> dict:
-        params = {}
-        if type:
-            params["type"] = type
-        if status:
-            params["status"] = status
-        if page is not None:
-            params["page"] = page
-        if size is not None:
-            params["size"] = size
-        return self._request("GET", "/nodes", params=params)
+        return self._request("GET", "/nodes", params=self._params(
+            type=type or None, status=status or None, page=page, size=size,
+        ))
 
     def get_node(self, node_id: str) -> dict:
         return self._request("GET", f"/nodes/{node_id}")
 
     def get_links(
-        self, node_id: Optional[str] = None, status: Optional[str] = None,
-        page: Optional[int] = None, size: Optional[int] = None,
+        self,
+        node_id: str | None = None,
+        status: str | None = None,
+        page: int | None = None,
+        size: int | None = None,
     ) -> dict:
-        params = {}
-        if node_id:
-            params["nodeId"] = node_id
-        if status:
-            params["status"] = status
-        if page is not None:
-            params["page"] = page
-        if size is not None:
-            params["size"] = size
-        return self._request("GET", "/links", params=params)
+        return self._request("GET", "/links", params=self._params(
+            nodeId=node_id or None, status=status or None, page=page, size=size,
+        ))
 
     def get_link(self, link_id: str) -> dict:
         return self._request("GET", f"/links/{link_id}")
 
     def get_services(
-        self, status: Optional[str] = None, node_id: Optional[str] = None,
-        page: Optional[int] = None, size: Optional[int] = None,
+        self,
+        status: str | None = None,
+        node_id: str | None = None,
+        page: int | None = None,
+        size: int | None = None,
     ) -> dict:
-        params = {}
-        if status:
-            params["status"] = status
-        if node_id:
-            params["nodeId"] = node_id
-        if page is not None:
-            params["page"] = page
-        if size is not None:
-            params["size"] = size
-        return self._request("GET", "/services", params=params)
+        return self._request("GET", "/services", params=self._params(
+            status=status or None, nodeId=node_id or None, page=page, size=size,
+        ))
 
     def get_service(self, service_id: str) -> dict:
         return self._request("GET", f"/services/{service_id}")
@@ -182,8 +200,12 @@ class SimulatorClient:
 
     # ------------------------------------------------------------------ 提交
     def set_service_path(
-        self, service_id: str, src_node_id: str, dst_node_id: str,
-        segments: list[dict], request_id: Optional[str] = None,
+        self,
+        service_id: str,
+        src_node_id: str,
+        dst_node_id: str,
+        segments: list[dict],
+        request_id: str | None = None,
     ) -> dict:
         """segments: [{"type":"link","id":"L00201"}, ...]，必须连续贯通。"""
         body = {
@@ -195,8 +217,11 @@ class SimulatorClient:
         return self._request("POST", f"/services/{service_id}/path", json=body)
 
     def start_simulation(
-        self, suite_id: str, scenario_id: str, script_id: str,
-        request_id: Optional[str] = None,
+        self,
+        suite_id: str,
+        scenario_id: str,
+        script_id: str,
+        request_id: str | None = None,
     ) -> dict:
         body = {
             "requestId": request_id or self.gen_request_id(),

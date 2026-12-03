@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 
 import networkx as nx
 
@@ -29,6 +30,7 @@ from common.modeling.models import Requirement
 from common.modeling.path_qos import compose_qos
 from common.modeling.qos_checker import check_qos
 
+log = logging.getLogger("dispatch_gate")
 
 @dataclass
 class DispatchBatch:
@@ -83,10 +85,16 @@ def build_dispatch_batch(
         - weighted_score_with_paths(plans, graph, current_paths, plan_config)
     )
 
+    log.info(
+        "dispatch gate: score_gain=%.3f, min_gain=%.3f, restrict_to_keys=%s",
+        score_gain, min_gain, restrict_to_keys,
+    )
+
     changed: list[FlowKey] = []
     repairs: list[FlowKey] = []
     candidates: list[tuple[FlowKey, FlowPlan]] = []
     for key, plan in plans.items():
+        log.debug("flow %s: plan=%s, current=%s", key, plan.path, current_paths.get(key))
         if not plan.path:
             continue
         current = current_paths.get(key) or []
@@ -94,6 +102,7 @@ def build_dispatch_batch(
             continue
         if needs_repair(graph, key, current, plan.requirement):
             repairs.append(key)
+            log.debug("flow %s: needs repair", key)
         changed.append(key)
         candidates.append((key, plan))
 

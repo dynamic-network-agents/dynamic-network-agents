@@ -8,11 +8,29 @@ test+background 装不下 → F2；都装得下 → F3。F1/F2 属硬失败（�
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from dataclasses import dataclass, field
+
 import networkx as nx
 
-from common.algorithms.flow.models import FlowClass, UavDemand
+from common.algorithms.flow.models import FlowClass
 from common.modeling.flow import service_is_test
 from common.modeling.models import Service
+
+
+@dataclass
+class UavDemand:
+    """按 UAV 汇总的出入向带宽需求（bps），分 test-only 与 test+bg 两档。
+
+    缺键返回 0（`defaultdict`）：分类时「该 UAV 无此方向需求」等价于 0。
+
+    本结构只服务分类（`classify_flow`），故与它的唯一工厂 `per_uav_demand` 同居。
+    """
+
+    out_test_only: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    in_test_only: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    out_all: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    in_all: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
 
 def uav_access_links(graph: nx.MultiGraph) -> dict[str, tuple[str, int]]:

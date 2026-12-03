@@ -70,14 +70,20 @@ def directional_demand(
     return dict(total)
 
 
-def add_load(load: dict[DirKey, int], demand: dict[DirKey, int]) -> None:
+def _apply(load: dict[DirKey, int], demand: dict[DirKey, int], sign: int) -> None:
+    """按 `sign`（+1 累加 / -1 扣减）把一份方向需求作用到负载上。"""
     for k, v in demand.items():
-        load[k] = load.get(k, 0) + v
+        load[k] = load.get(k, 0) + sign * v
+
+
+def add_load(load: dict[DirKey, int], demand: dict[DirKey, int]) -> None:
+    """把一份方向需求累加进负载。"""
+    _apply(load, demand, 1)
 
 
 def remove_load(load: dict[DirKey, int], demand: dict[DirKey, int]) -> None:
-    for k, v in demand.items():
-        load[k] = load.get(k, 0) - v
+    """把一份方向需求从负载里扣掉。"""
+    _apply(load, demand, -1)
 
 
 def fits(
@@ -106,5 +112,10 @@ def utilization(
 
 
 def max_utilization(load: dict[DirKey, int], capacity: dict[str, int]) -> float:
-    u = utilization(load, capacity)
-    return max(u.values()) if u else 0.0
+    """负载的最大方向利用率（空负载返回 0.0）。"""
+    best = 0.0
+    for (lid, _sign), v in load.items():
+        cap = capacity.get(lid, 0)
+        if cap > 0:
+            best = max(best, v / cap)
+    return best

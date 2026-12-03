@@ -12,7 +12,7 @@ src/
 │   ├── modeling/    #   数学建模（纯计算，无 IO）
 │   ├── algorithms/  #   算法库（topology / path / flow 三分）
 │   ├── control/     #   闭环控制（epoch 状态机 / 下发闸门 / 实测校验）
-│   ├── observability/ #  观测留痕与指标产出（感知/生成/下发三段耗时）
+│   ├── observability/ #  观测留痕与指标产出（三段耗时 + 日志落盘 src/log/）
 │   ├── config/      #   配置加载 + 令牌读取
 │   └── util/        #   通用工具（预留）
 ├── baseline/        # 传统路径入口（无 Agent/LLM）
@@ -33,13 +33,13 @@ baseline 是确定性闭环、全程不走 LLM，放进共享层会给它引入�
 
 | 目录 | 职责 | 关键文件 | 允许依赖 |
 |---|---|---|---|
-| `common/modeling/` | 纯数据模型 + QoS 计算，**无 IO、无 NetworkX 图依赖** | `models.py`（数据模型）、`flow.py`（flow 分组/需求聚合）、`path_qos.py`（静态 QoS 合成）、`qos_checker.py`（容差判定）、`link_quality.py`（代价归一化）、`measured_qos.py`（实测达标率） | 仅自身模块间（`models` ← `path_qos` ← `qos_checker` / `link_quality`；`models` ← `flow`） |
-| `common/algorithms/` | 算法库，按领域三分 | `topology/`（`graph.py` 建图与路径工具、`capacity.py` 方向容量记账）、`path/`（`k_shortest.py` Yen、`single_flow.py` 早期单 flow 选路）、`flow/`（`planner.py` 门面 + `models`/`classification`/`candidates`/`scoring`/`placement`） | `common.modeling` + `networkx`；三个子域互不依赖 |
-| `common/perception/` | 感知层：冻结快照 + 事件流 | `snapshot.py`（`NetworkSnapshot` / `SnapshotSource`）、`events.py`（`EventSource` / `filter_actionable`） | `common.modeling` + `common.algorithms.topology` |
-| `common/simulator/` | 仿真器 HTTP 适配 | `client.py`（`SimulatorClient`）、`executor.py`（`PathExecutor`） | `client.py` 仅 `requests`；`executor.py` 依赖 `common.algorithms.topology`（校验用） |
-| `common/control/` | 闭环控制：epoch 状态机 / 下发闸门 / 实测校验 | `loop.py`（`Orchestrator.step/run`）、`dispatch_gate.py`（下发闸门）、`verifier.py`（采样投票 + 惩罚集） | `common.perception` + `common.simulator` + `common.algorithms.flow` |
+| `common/modeling/` | 纯数据模型 + QoS 计算，**无 IO、无 NetworkX 图依赖** | `models.py`（数据模型 + `flow_key_of` / `link_params_of`）、`flow.py`（flow 分组/需求聚合）、`graph_index.py`（链路 O(1) 查表）、`path_qos.py`（静态 QoS 合成）、`qos_checker.py`（容差判定，**表驱动**）、`link_quality.py`（代价归一化）、`measured_qos.py`（实测达标率） | 仅自身模块间（`models` ← `path_qos` ← `qos_checker` / `link_quality`；`models` ← `flow`；`graph_index` ← `path_qos` / `algorithms.topology`） |
+| `common/algorithms/` | 算法库，按领域三分 | `topology/`（`graph.py` 建图与路径工具、`capacity.py` 方向容量记账）、`path/`（`k_shortest.py` Yen、`single_flow.py` 早期单 flow 选路）、`flow/`（`planner.py` 门面 + `models`/`ledger`/`classification`/`candidates`/`scoring`/`placement`） | `common.modeling` + `networkx`；`flow` 依赖 `topology`（构图与路径工具），`path` 独立 |
+| `common/perception/` | 感知层：冻结快照 + 事件流 | `snapshot.py`（`NetworkSnapshot` / `SnapshotSource` / `primary_access_map` / `sample_scope`）、`events.py`（`EventSource` / `filter_actionable`） | `common.modeling` + `common.algorithms.topology` |
+| `common/simulator/` | 仿真器 HTTP 适配 | `client.py`（`SimulatorClient`：`_send`/`_decode`/`_request`）、`executor.py`（`PathExecutor`） | `client.py` 仅 `requests`；`executor.py` 依赖 `common.algorithms.topology`（校验用） |
+| `common/control/` | 闭环控制：epoch 状态机 / 下发闸门 / 实测校验 | `loop.py`（`Orchestrator`：相位机 + epoch 编排）、`config.py`（四组子配置）、`triggers.py`（`TriggerTracker`）、`reconcile.py`（`ReconcileTracker`）、`dispatcher.py`（`BatchDispatcher`）、`dispatch_gate.py`（下发闸门）、`verifier.py`（采样投票 + 惩罚集） | `common.perception` + `common.simulator` + `common.algorithms.flow` |
 | `common/config/` | 配置加载 + 令牌读取，**无 IO 之外的业务逻辑** | `settings.py`（`load_settings` / `load_open_token`） | 仅 stdlib / 第三方（yaml、json），不依赖任何 src 模块 |
-| `common/observability/` | 观测留痕与指标产出（不参与决策） | `timeline.py`（`DecisionTimeline` / `EventKind`）、`metrics.py`（`collect_metrics` / `RunMetrics`） | 仅 stdlib；baseline 与 agent 共用同一计时口径 |
+| `common/observability/` | 观测留痕与指标产出（不参与决策） | `timeline.py`（`DecisionTimeline` / `EventKind`）、`metrics.py`（`collect_metrics` / `RunMetrics`）、`logging_setup.py`（日志落盘到 `src/log/`） | 仅 stdlib；baseline 与 agent 共用同一计时口径 |
 | `common/util/` | 通用工具（预留，当前空壳） | — | 仅 stdlib |
 | `baseline/` | 传统路径：确定性事件驱动重路由闭环 + 入口（无 Agent/LLM） | `main.py`（入口） | `common/*` |
 | `agents/ops/` | 运维智能体：态势采集、拓扑感知、链路质量评估、异常检测、故障诊断、自愈建议（**无写权限**） | `__init__.py`（`SituationReport` / `Anomaly` / `Diagnosis` 契约） | `common.perception` + `common.modeling` + `agents.llm` |
@@ -86,6 +86,16 @@ agents：ops ← llm ；resource ← a2a + common.algorithms.flow ；a2a 仅 std
 
 ### 容差（`qos_checker.py` `Tolerances`，硬编码，勿改）
 - 时延 `+1.0`、抖动 `+1e-9`、丢包 `+1e-9`、误码 `+1e-12`、带宽**无容差**。`check_qos` 返回 `QoSResult(feasible, violations, margin)`，`margin` 语义：时延/抖动/丢包/误码为 `req - 实际`（正=有余量），带宽为 `实际 - req`。
+- 判定是**表驱动**的（`qos_checker.py` 的 `_CHECKS`）：五项按固定顺序（delay→jitter→bandwidth→packet_loss→ber）列出，每项给取值、方向、容差来源。**改判定请改表，不要另写分支**（`violations` 顺序即表顺序）。
+
+### 单一实现清单（口径只有一处，别再复制一份）
+| 口径 | 唯一实现 | 谁在用 |
+|---|---|---|
+| flow 键（无序端点对） | `modeling/models.py::flow_key_of` | `Service.flow_key`、`snapshot.running_flow_map` |
+| 链路端点查表 | `modeling/graph_index.py::require_link_ends` | `topology/graph.py::link_endpoints`、`modeling/path_qos.py::edge_data_by_link_id` |
+| 边属性 → `LinkParams` | `modeling/models.py::link_params_of` | `path_qos.compose_qos`、`link_quality.path_cost` |
+| QoS 五项判定 | `modeling/qos_checker.py::_CHECKS` | `check_qos` |
+| 并行链路择优（N2） | `topology/graph.py::node_path_link_options` | `node_path_to_link_ids`、`flow/candidates.py` |
 
 ### 单位差异（易踩坑）
 - `Actual.err_pct` 是**百分数（0~100）**，`Requirement.ber` 是**无量纲误码率**，二者不可直接比较（见 `models.py` 字段注释）。
@@ -124,18 +134,27 @@ agents：ops ← llm ；resource ← a2a + common.algorithms.flow ；a2a 仅 std
   `excluded_paths`（实测违约路径惩罚集）。注意 `bandwidth_headroom` 与 `utilization_limit`
   是两个不同阈值，勿混用。
 - 规划器模块分层（`common/algorithms/flow/planner.py` 为门面，重导出公共 API）：
-  `models`（数据模型 + `CapacityState` 容量账本）← `classification`（F1/F2/F3）
+  `models`（规划域纯模型）← `ledger`（容量账本 `CapacityState`）← `classification`（F1/F2/F3）
   / `candidates`（路径归一化 + K-最短候选）/ `scoring`（达标判定 + 加权评分）
-  ← `placement`（两阶段贪心 + 局部搜索）← `planner.plan`（编排）。
+  ← `placement`（放置顺序 + 两阶段贪心 + 局部搜索）← `planner.plan`（编排）。
+- **局部搜索的两条口径**（2026-12-02 重构后）：
+  ① **试算不改计划**：给「假设路径」打分走 `scoring.score_with_state(..., overrides=…)`
+  / `flow_meets_utilization(..., path=…)`，**不要**临时改写 `FlowPlan.path` 再改回来
+  （旧做法已废弃，异常路径会留污染）；② **账本操作在 `CapacityState` 上**：
+  `without_flow`（基底账本）+ `with_flow`（试算账本）做增量负载，
+  `recompute_with_paths` 做全量重算，两者逐键一致（不变量由单测断言）。
 - 闭环常量在 `configs/app.yaml`（`reroute_min_gain` / `settle_sec` / `verify_windows` /
   `corrective_rounds` / `trigger_settle_sec` / `heartbeat_sec` / `min_switch_interval_sec` /
   `batch_pace_sec` / `max_batches_per_run`），默认值为建议值，待实验标定。
+  **代码侧按关注点分四组**（`common/control/config.py`：`PerceptionConfig` /
+  `DispatchConfig` / `ConvergenceConfig` / `StartupConfig`），映射在 `src/baseline/main.py`；
+  `configs/app.yaml` 的键**不变**。
 - `optimize_flow`（`common/algorithms/path/single_flow.py`）是早期单 flow 选路，**已不在闭环里**，仅保留做离线对比（T3.2）。
 
 ## 待核对事项（写代码前勿自行拍板，需对照仿真器/接口实测）
 
 1. **flow 键控口径（已定 A3：改无序）**：代码原 `flow_key = (src_node_id, dst_node_id)` 是**有序**的，而仿真器 `_flow_for` 按**无序**端点对匹配。**决定改为 `tuple(sorted(...))`**，与仿真器对齐；改动见 `docs/task_split/flow_planner_task.md` T0.1。
-2. **`category` 无字段（已定 A2：只保 test）**：公开 API 无 `category`。**决定只保 test**：主路径用 `ctrlToken` 调内部 `/api/ctrl/v1/svc-meta` 取 `category`；拿不到 `ctrlToken` 时用 `serviceId` 前缀 `TSV*` 兜底或退化为统一保护所有 `running`。不再以「MVP 统一保护所有 running」为默认策略。
+2. **`category` 无字段（已定 A2：只保 test，且只用公开令牌）**：公开 API 无 `category`。官方要求只能使用公开令牌，因此**算法不调用 `/api/ctrl/*`**（不用 `ctrlToken` 取 `svc-meta`）。test 判定：`category` 字段若存在则采用（当前公开 API 下恒为空），否则用 `serviceId` 前缀 `TSV*` 兜底（`common/modeling/flow.py::service_is_test`）。**待核对**：`TSV*` 前缀只在当前场景库成立，官方无命名约定；若前缀失效，退化为统一保护所有 `running`。
 3. 其余「待核对」口径以根 `CLAUDE.md`「关键事实」为准（`node_move` 失效、`simulation/start` 未实现、`extraLinkIds` 真义等）。
 
 ## 测试布局（与根一致）
@@ -148,3 +167,4 @@ agents：ops ← llm ；resource ← a2a + common.algorithms.flow ；a2a 仅 std
 
 - 先给方案（目标/涉及文件/关键设计/验收标准），确认后再写代码；SOLID + 组合优于继承 + 迪米特；令牌不入代码、不打印、不提交（详见根 `CLAUDE.md`）。
 - 版本记录：较大功能更新后在 `versions/` 新增一条 `日期_task_subtask.md`。
+- **文档同步（硬性）**：改动 `src/` 下的算法或流程相关逻辑（`algorithms/`、`control/`、`perception/` 中的选路、放置、闭环、判定等行为）时，**同步更新 `docs/` 中对应的文档**（口径、步骤、常量、结论数字都要与代码一致），不得只改代码。文档找不到对应位置时，先补到 `docs/index.md` 登记的文档中，并在版本记录里写明。

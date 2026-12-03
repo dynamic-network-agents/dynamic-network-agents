@@ -10,7 +10,13 @@ import sys
 from common.algorithms.topology.capacity import add_load, capacity_map, directional_demand
 from common.algorithms.flow.planner import normalize_path
 from common.algorithms.topology.graph import build_graph
-from common.control.loop import Orchestrator, OrchestratorConfig
+from common.control.config import (
+    ConvergenceConfig,
+    DispatchConfig,
+    OrchestratorConfig,
+    PerceptionConfig,
+)
+from common.control.loop import Orchestrator
 from common.modeling.models import Link, Node, Service
 
 SC = "simulator/data/scenarios/sce20261010-conf02/sce01/"
@@ -109,9 +115,12 @@ class ScenarioClient:
 def main():
     client, clock = ScenarioClient(), Clock()
     orch = Orchestrator(client, OrchestratorConfig(
-        candidate_path_count=30, batch_pace_s=0, event_coalesce_s=3, batch_settle_s=10,
-        verify_window_count=3, verify_required_votes=2, corrective_round_limit=1,
-        heartbeat_interval_s=60, min_switch_interval_s=10,
+        perception=PerceptionConfig(candidate_path_count=30),
+        dispatch=DispatchConfig(min_switch_interval_s=10, batch_pace_s=0),
+        convergence=ConvergenceConfig(
+            event_coalesce_s=3, batch_settle_s=10, verify_window_count=3,
+            verify_required_votes=2, corrective_round_limit=1, heartbeat_interval_s=60,
+        ),
     ), clock=clock, sleep=lambda s: clock.tick(s))
 
     def advance(seconds, label):

@@ -3,7 +3,7 @@ import pytest
 
 from common.modeling.models import Requirement
 from common.modeling.path_qos import QoSMetrics
-from common.modeling.qos_checker import check_qos
+from common.modeling.qos_checker import Tolerances, check_qos
 
 
 def _req(d=150.0, j=30.0, b=2_000_000, ber=1e-4, loss=0.05):
@@ -48,3 +48,29 @@ def test_ber_tolerance_boundary():
 def test_packet_loss_tolerance_boundary():
     assert check_qos(_qos(loss=0.05 + 1e-10), _req()).feasible
     assert not check_qos(_qos(loss=0.05 + 1e-8), _req()).feasible
+
+
+# --------------------------------------------------------------------------- 表驱动口径
+def test_violations_order_is_fixed():
+    """`violations` 的顺序固定：delay→jitter→bandwidth→packet_loss→ber。"""
+    r = check_qos(_qos(d=999.0, j=999.0, b=1, ber=9.9, loss=9.9), _req())
+    assert r.violations == ["delay", "jitter", "bandwidth", "packet_loss", "ber"]
+
+
+def test_margin_sign_convention():
+    """上界型裕度 = 需求−实际；带宽（下界型）= 实际−需求。"""
+    r = check_qos(_qos(d=100.0, j=10.0, b=3_000_000, ber=1e-5, loss=0.01), _req())
+    assert r.margin["delay"] == pytest.approx(50.0)            # 150 − 100
+    assert r.margin["jitter"] == pytest.approx(20.0)           # 30 − 10
+    assert r.margin["bandwidth"] == pytest.approx(1_000_000)    # 3M − 2M（实际−需求）
+    assert r.margin["packet_loss"] == pytest.approx(0.04)
+    assert r.margin["ber"] == pytest.approx(9e-5)
+
+
+def test_zero_tolerance_makes_boundaries_strict():
+    """容差置 0 时，上下界都是严格比较。"""
+    strict = Tolerances(delay_ms=0.0, jitter_ms=0.0, packet_loss=0.0, ber=0.0)
+    assert check_qos(_qos(d=150.0), _req(), strict).feasible    # 恰好等于需求
+    assert not check_qos(_qos(d=150.1), _req(), strict).feasible
+    assert check_qos(_qos(b=2_000_000), _req(), strict).feasible
+    assert not check_qos(_qos(b=1_999_999), _req(), strict).feasible

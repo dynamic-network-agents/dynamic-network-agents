@@ -72,6 +72,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - 完整启动/停止 runbook：`simulator/README.md`（Linux x64 + 本机 Mac，端口表、就绪信号、日志噪音）、`mac-docker-trial/README.md`（Mac 实际路径：`docker compose -f mac-docker-trial/compose.local.yml ...`，OVS/Rosetta 说明）。
 
+### 代码与进度一律以本地仓库为准（重要）
+
+**默认只在本地仓库（本机 Mac 工作副本 `/Users/cc/freelancer/feature/dynamic-network-agents`）查看代码、查任务进度、跑测试。** 远程服务器 `121.43.114.121` 上的代码副本**与本地不同步**，两者内容可能不一致。
+
+- 查代码现状、读文件、跑单测、判进度、估工作量 → **一律用本地仓库**（`git log` / `git status` / `uv run pytest src/ tests/`），**不要 SSH 到服务器去读代码**。
+- **需要启动/使用远程环境时（仿真器、agent、baseline、work_bench、真机跑实验）由我明确指示**，届时再按 `simulator/README.md` 的 runbook 操作；未获指示时不要自行连服务器、启容器或下发路径。
+- 结论若引用服务器上的状态（如"服务器已提交到某个 commit"、"仿真器在跑"），须标明是**服务器侧**的观察，且不得用它替代本地代码现状的判断。
+- 两地代码同步（如 `git pull` / `git push` / 往服务器推 commit）也**由我指示后再做**，不要主动执行。
+
 ## 关键事实（非显然，已核实）
 
 - **路径是 flow 级不是 service 级**：`_flow_for(src,dst)` 按 src/dst IP 键控，同对 UAV 业务共用一条路径。API 不按 `category` 过滤，`background` 业务也可重路由。

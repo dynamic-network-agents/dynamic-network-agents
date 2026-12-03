@@ -2,11 +2,27 @@
 
 字段名对齐公开 API 的 JSON 字段（camelCase），内部用 snake_case；
 每个 dataclass 提供 `from_dict` 解析，缺失字段给安全默认值。
+
+本模块只放**数据模型与纯转换**（无 IO、无 NetworkX 依赖）。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
+
+
+def flow_key_of(src_node_id: str, dst_node_id: str) -> tuple[str, str]:
+    """flow 键 = **无序**端点对（字典序小的在前）。
+
+    与仿真器 `_flow_for` 的 (ip1,ip2)/(ip2,ip1) 匹配对齐：同一对 UAV 的正反两条
+    业务落在同一个 flow 下，共用一条路径。
+
+    口径只有这一处实现：`Service.flow_key` 与快照对账（`running_flow_map`）都用它，
+    避免多处各写一遍排序规则。
+    """
+    if src_node_id <= dst_node_id:
+        return (src_node_id, dst_node_id)
+    return (dst_node_id, src_node_id)
 
 
 # --------------------------------------------------------------------------- 节点
@@ -16,7 +32,7 @@ class Position:
     y: float
 
     @classmethod
-    def from_dict(cls, d: Optional[dict]) -> Optional["Position"]:
+    def from_dict(cls, d: dict | None) -> "Position | None":
         if not d:
             return None
         return cls(x=float(d.get("x", 0.0)), y=float(d.get("y", 0.0)))
@@ -27,9 +43,9 @@ class Node:
     node_id: str
     name: str = ""
     node_type: str = ""            # uav / ground / air
-    ip: Optional[str] = None
-    mask: Optional[str] = None
-    position: Optional[Position] = None
+    ip: str | None = None
+    mask: str | None = None
+    position: Position | None = None
     status: str = "online"         # online / offline
 
     @property
@@ -76,7 +92,7 @@ class Link:
     src_node_id: str
     dst_node_id: str
     status: str = "up"             # up / down
-    params: Optional[LinkParams] = None
+    params: LinkParams | None = None
 
     @property
     def up(self) -> bool:
@@ -93,6 +109,21 @@ class Link:
             status=d.get("status", "up"),
             params=LinkParams.from_dict(p) if p else None,
         )
+
+
+def link_params_of(edge_data: dict[str, Any]) -> LinkParams:
+    """图的边属性 dict → `LinkParams`。
+
+    边属性由 `build_graph` 写入（字段名 snake_case）。`compose_qos`（静态 QoS 合成）
+    与 `path_cost`（代价排序）都要做这一步，**只有这一处实现**，避免两份字段拷贝漂移。
+    """
+    return LinkParams(
+        delay_ms=edge_data["delay_ms"],
+        jitter_ms=edge_data["jitter_ms"],
+        bandwidth_bps=edge_data["bandwidth_bps"],
+        ber=edge_data["ber"],
+        packet_loss_rate=edge_data["packet_loss_rate"],
+    )
 
 
 # --------------------------------------------------------------------------- 业务
@@ -137,7 +168,7 @@ class ServicePath:
         return [seg.id for seg in self.segments if seg.type == "link"]
 
     @classmethod
-    def from_dict(cls, d: Optional[dict]) -> Optional["ServicePath"]:
+    def from_dict(cls, d: dict | None) -> "ServicePath | None":
         if not d:
             return None
         return cls(
@@ -154,10 +185,10 @@ class Actual:
     eff_bw_bps: int
     err_pct: float                 # 百分比 0~100
     packet_loss_rate: float        # 0~1
-    qos_meet: Optional[bool] = None
+    qos_meet: bool | None = None
 
     @classmethod
-    def from_dict(cls, d: Optional[dict]) -> Optional["Actual"]:
+    def from_dict(cls, d: dict | None) -> "Actual | None":
         if not d:
             return None
         return cls(
@@ -179,9 +210,9 @@ class Service:
     priority: int = 0              # 1~8，只读
     status: str = ""               # pending/running/stopped/finished/failed
     category: str = ""             # background / test（仅 test 计分）
-    requirement: Optional[Requirement] = None
-    path: Optional[ServicePath] = None
-    actual: Optional[Actual] = None
+    requirement: Requirement | None = None
+    path: ServicePath | None = None
+    actual: Actual | None = None
 
     @property
     def is_test(self) -> bool:
@@ -199,9 +230,9 @@ class Service:
         """flow 键 = 无序端点对（与仿真器 `_flow_for` 的 (ip1,ip2)/(ip2,ip1) 匹配对齐）。
 
         同一对 UAV 的正反两条业务落在同一个 flow 下，共用一条路径。
+        口径实现见 `flow_key_of`。
         """
-        a, b = self.src_node_id, self.dst_node_id
-        return (a, b) if a <= b else (b, a)
+        return flow_key_of(self.src_node_id, self.dst_node_id)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Service":

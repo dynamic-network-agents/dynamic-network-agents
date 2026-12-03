@@ -27,6 +27,7 @@ data/
 # 运行时产物
 logs/
 *.log
+src/log/           # 日志系统输出目录（run / 按天 / error / jsonl）
 .pytest_cache/
 .coverage
 htmlcov/

@@ -32,6 +32,8 @@ from common.modeling.path_qos import compose_qos
 from common.modeling.qos_checker import check_qos
 
 __all__ = ["candidate_paths", "normalize_path", "validate_path"]
+# `normalize_path` / `validate_path` 的**实现**在 `common/algorithms/topology/graph.py`
+#（只依赖图本身），此处重导出以保持本模块的公共 API 面不变。
 
 
 def candidate_paths(

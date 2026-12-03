@@ -22,6 +22,7 @@ from common.simulator.client import SimulatorClient
 from common.algorithms.flow.planner import FlowPlan
 from common.modeling.flow import FlowKey
 from common.modeling.models import Service
+from common.observability.flow_report import verify_report
 
 log = logging.getLogger("reroute_loop.verifier")
 
@@ -114,6 +115,7 @@ class PathVerifier:
             key for key, predicted in self._predicted.items()
             if predicted and observed.get(key) is False
         ]
+        self._log_verify(observed, mismatches)
         for key in mismatches:
             plan = self._plans.get(key)
             if plan is not None and plan.path:
@@ -123,6 +125,34 @@ class PathVerifier:
             return VerifyOutcome(mismatches=mismatches, corrective_round=self._corrective_round)
         self._corrective_round = 0
         return VerifyOutcome(mismatches=mismatches)
+
+    def _log_verify(
+        self, observed: dict[FlowKey, bool | None], mismatches: list[FlowKey],
+    ) -> None:
+        """校验明细：逐 **test flow** 打「预测 vs 实测 + 票数」。
+
+        只看 test flow（background 业务不参与判据，见模块 docstring）。
+        """
+        test_flows = set(self._test_service_flow.values())
+        watched = [k for k in self._predicted if k in test_flows]
+        log.info(
+            "校验完成：采样窗=%d 受检 flow=%d 失配=%d",
+            len(self._votes), len(watched), len(mismatches),
+            extra={
+                "verify_windows": len(self._votes),
+                "verify_watched_flows": len(watched),
+                "verify_mismatches": len(mismatches),
+            },
+        )
+        for key in sorted(watched):
+            report = verify_report(
+                key,
+                self._predicted.get(key, False),
+                observed.get(key),
+                sum(1 for sample in self._votes if sample.get(key) is True),
+                sum(1 for sample in self._votes if sample.get(key) is False),
+            )
+            log.info(report.line, extra=report.extra)
 
     def _sample_meet(self) -> dict[FlowKey, bool | None]:
         """只对 test 业务采样（`actual.qosMeet`），按 flow 聚合。"""

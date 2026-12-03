@@ -4,8 +4,11 @@ import pytest
 from common.perception.snapshot import (
     NON_RELAYABLE_NODE_TYPES,
     SnapshotSource,
+    primary_access_map,
     primary_access_of,
+    sample_scope,
 )
+from common.modeling.models import Service
 
 
 class FakeClient:
@@ -109,3 +112,35 @@ def test_snapshot_computes_primary_access():
     snap = SnapshotSource(client).fetch()
     key = ("UAV1", "UAV2")
     assert snap.primary_access[key] == ("L1", "L3")
+
+
+# --------------------------------------------------------------------------- 快照组装的两个纯函数
+def _svc(sid, src, dst, category="test"):
+    return Service(
+        service_id=sid, src_node_id=src, dst_node_id=dst,
+        priority=4, category=category,
+    )
+
+
+def test_primary_access_map_skips_flows_without_usable_path():
+    """没有已装路径 / 首跳链路不在图里 → 该 flow 无主接入（不施加 N0 约束）。"""
+    flows = {
+        ("UAV1", "UAV2"): [_svc("TSV1", "UAV1", "UAV2")],
+        ("GND1", "GND2"): [_svc("TSV2", "GND1", "GND2")],
+    }
+    ends = {"L1": ("UAV1", "GND1"), "L3": ("GND2", "UAV2")}
+    out = primary_access_map(
+        flows,
+        {("UAV1", "UAV2"): ["L1", "L3"], ("GND1", "GND2"): []},
+        ends,
+    )
+    assert out == {("UAV1", "UAV2"): ("L1", "L3")}
+
+
+def test_test_scope_maps_test_services_to_flow():
+    """test 采样范围：serviceId -> flow_key（背景业务不入范围）。"""
+    flows = {
+        ("UAV1", "UAV2"): [_svc("TSV1", "UAV1", "UAV2"), _svc("BGV1", "UAV1", "UAV2",
+                                                              category="background")],
+    }
+    assert sample_scope(flows) == {"TSV1": ("UAV1", "UAV2")}

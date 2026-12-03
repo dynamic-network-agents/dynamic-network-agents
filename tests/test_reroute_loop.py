@@ -1,6 +1,13 @@
 """reroute_loop 在线闭环单测（mock client，不依赖仿真器）。"""
 from common.perception.events import filter_actionable
-from common.control.loop import Orchestrator, OrchestratorConfig
+from common.control.config import (
+    ConvergenceConfig,
+    DispatchConfig,
+    OrchestratorConfig,
+    PerceptionConfig,
+    StartupConfig,
+)
+from common.control.loop import Orchestrator, oriented_path
 
 
 class Clock:
@@ -140,7 +147,12 @@ class MockClient:
         return {"links": self._links}
 
     def get_services(self, **kw):
-        return {"services": [{"serviceId": sid, "status": "running"} for sid in self._services]}
+        # 与真实列表接口一致（仿真软件接口.md:96）：列表项带 srcNodeId/dstNodeId
+        return {"services": [
+            {"serviceId": sid, "status": "running",
+             "srcNodeId": svc["srcNodeId"], "dstNodeId": svc["dstNodeId"]}
+            for sid, svc in self._services.items()
+        ]}
 
     def get_service(self, sid):
         self.service_calls += 1
@@ -215,7 +227,10 @@ def test_step_plans_and_applies_when_no_current_path():
         _topology(), _links(), {"TSV0001": _service()},
         current_paths={}, install_default_paths=False,
     )
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, min_switch_interval_s=0))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5),
+        dispatch=DispatchConfig(min_switch_interval_s=0),
+    ))
     assert orch.step(force=True) == 1
     assert client.applied == [("TSV0001", ["L1", "L2", "L3"])]
 
@@ -226,9 +241,22 @@ def test_step_reverses_path_for_reverse_service():
         _topology(), _links(), {"TSV0002": _service("TSV0002", "UAV2", "UAV1")},
         current_paths={}, install_default_paths=False,
     )
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, min_switch_interval_s=0))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5),
+        dispatch=DispatchConfig(min_switch_interval_s=0),
+    ))
     assert orch.step(force=True) == 1
     assert client.applied == [("TSV0002", ["L3", "L2", "L1"])]
+
+
+def test_oriented_path_follows_service_direction():
+    """提交方向按**业务自身**的 src→dst（flow_key 是无序对，可能与业务方向相反）。"""
+    key = ("UAV1", "UAV2")
+    path = ["L1", "L2", "L3"]
+    # 业务 src == key[0] → 原样
+    assert oriented_path(path, "UAV1", key) == path
+    # 业务 src == key[1] → 反向
+    assert oriented_path(path, "UAV2", key) == ["L3", "L2", "L1"]
 
 
 def test_step_skips_when_path_unchanged():
@@ -236,7 +264,10 @@ def test_step_skips_when_path_unchanged():
         _topology(), _links(), {"TSV0001": _service()},
         current_paths={"TSV0001": ["L1", "L2", "L3"]},
     )
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, min_switch_interval_s=0))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5),
+        dispatch=DispatchConfig(min_switch_interval_s=0),
+    ))
     assert orch.step(force=True) == 0
     assert client.applied == []
 
@@ -244,7 +275,9 @@ def test_step_skips_when_path_unchanged():
 def test_event_cursor_starts_from_server_time():
     # skip_history=True：首轮用 GET /time 的 tsUs 初始化游标，不重放历史事件
     client = MockClient(_topology(), _links(), {}, server_ts_us=1_800_000_123_456_789)
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, skip_history=True))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5, skip_history=True),
+    ))
     orch.step()
     assert client.event_cursors == [1_800_000_123_456_789]
     assert orch.events.since_ts_us == 1_800_000_123_456_789
@@ -252,7 +285,9 @@ def test_event_cursor_starts_from_server_time():
 
 def test_event_cursor_replays_history_when_disabled():
     client = MockClient(_topology(), _links(), {}, server_ts_us=1_800_000_123_456_789)
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, skip_history=False))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5, skip_history=False),
+    ))
     orch.step()
     assert client.event_cursors == [0]
 
@@ -263,7 +298,9 @@ def test_event_cursor_falls_back_to_zero_without_server_time():
             raise RuntimeError("boom")
 
     client = NoTimeClient(_topology(), _links(), {})
-    orch = Orchestrator(client, OrchestratorConfig(candidate_path_count=5, skip_history=True))
+    orch = Orchestrator(client, OrchestratorConfig(
+        perception=PerceptionConfig(candidate_path_count=5, skip_history=True),
+    ))
     orch.step()
     assert client.event_cursors == [0]
 
@@ -304,19 +341,27 @@ def _two_path_links(bw_main=10_000_000, bw_alt=10_000_000, down=("L2c",)):
 
 
 def _orch(client, clock=None, **kw):
-    base = dict(candidate_path_count=5, min_switch_interval_s=0.0, batch_pace_s=0.0,
-                event_coalesce_s=0.0, batch_settle_s=10.0, verify_window_count=2,
-                verify_required_votes=2, corrective_round_limit=1,
-                heartbeat_interval_s=60.0)
-    base.update(kw)
+    """按分组构造配置；`kw` 形如 `perception__candidate_path_count=8`。"""
+    groups = {
+        "perception": PerceptionConfig(candidate_path_count=5),
+        "dispatch": DispatchConfig(min_switch_interval_s=0.0, batch_pace_s=0.0),
+        "convergence": ConvergenceConfig(
+            event_coalesce_s=0.0, batch_settle_s=10.0, verify_window_count=2,
+            verify_required_votes=2, corrective_round_limit=1, heartbeat_interval_s=60.0,
+        ),
+        "startup": StartupConfig(),
+    }
+    for key, value in kw.items():
+        group, _, attr = key.partition("__")
+        setattr(groups[group], attr, value)
     clock = clock or Clock()
-    return Orchestrator(client, OrchestratorConfig(**base), clock=clock,
+    return Orchestrator(client, OrchestratorConfig(**groups), clock=clock,
                         sleep=lambda s: clock.tick(s))
 
 
 def _settle_and_verify(orch, clock, max_steps=6):
     """推进到校验完成（不关心返回值）。"""
-    clock.tick(orch.config.batch_settle_s + 0.1)
+    clock.tick(orch.config.convergence.batch_settle_s + 0.1)
     for _ in range(max_steps):
         orch.step()
         clock.tick(1.1)
@@ -360,7 +405,7 @@ def test_no_repost_after_one_batch():
     for _ in range(10):
         clock.tick(5.0)
         assert orch.step() == 0
-    clock.tick(orch.config.heartbeat_interval_s + 1)
+    clock.tick(orch.config.convergence.heartbeat_interval_s + 1)
     assert orch.step() == 0
     assert len(client.applied) == 1
 
@@ -401,7 +446,7 @@ def test_delta_min_blocks_zero_gain_background_move():
     assert client.applied == []
 
     client2, orch2 = scenario()
-    assert _orch(client2, min_gain_threshold=0.0).step(force=True) == 1
+    assert _orch(client2, dispatch__min_gain_threshold=0.0).step(force=True) == 1
 
 
 def test_hard_flow_costs_no_action():
@@ -448,7 +493,7 @@ def test_batch_budget_stops_optimization():
         current_paths={"TSV0001": ["L1", "L2c", "L3"]},
     )
     clock = Clock()
-    orch = _orch(client, clock, max_batches_per_run=1)
+    orch = _orch(client, clock, dispatch__max_batches_per_run=1)
     assert orch.step(force=True) == 1
     # 再来一次可行动事件也不应再开 epoch
     client._event_queue.append([

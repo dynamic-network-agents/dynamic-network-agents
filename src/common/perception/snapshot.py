@@ -16,7 +16,7 @@ import networkx as nx
 from common.algorithms.topology.graph import build_graph, parse_links, parse_nodes
 from common.simulator.client import SimulatorClient
 from common.modeling.flow import FlowKey, group_services_by_flow, service_is_test
-from common.modeling.models import Service
+from common.modeling.models import Service, flow_key_of
 
 #: 空中节点（nodeType=air）在仿真器里是**主机**，业务流只能在交换机间转发、
 #: 主机只能作首/末锚点（`sim_src/netsim/openapi.py:1864`）。路径里出现 air
@@ -75,6 +75,34 @@ def primary_access_of(
     return None
 
 
+def primary_access_map(
+    flows: dict[FlowKey, list[Service]],
+    current_paths: dict[FlowKey, list[str]],
+    link_ends: dict[str, tuple[str, str]],
+) -> dict[FlowKey, tuple[str, str]]:
+    """由**已装路径**反推每个 flow 的 (源主接入, 宿主接入) 链路 id（N0）。
+
+    反推规则见 `primary_access_of`。拿不到已装路径 / 首跳链路不在图里 → 该 flow
+    没有主接入（候选侧不施加 N0 约束）。
+    """
+    out: dict[FlowKey, tuple[str, str]] = {}
+    for key in flows:
+        access = primary_access_of(current_paths.get(key, []), key, link_ends)
+        if access is not None:
+            out[key] = access
+    return out
+
+
+def sample_scope(flows: dict[FlowKey, list[Service]]) -> dict[str, FlowKey]:
+    """test 业务 `serviceId -> flow_key`（校验器的采样范围）。"""
+    return {
+        service.service_id: key
+        for key, svcs in flows.items()
+        for service in svcs
+        if service_is_test(service)
+    }
+
+
 class SnapshotSource:
     """从仿真器拉取 `NetworkSnapshot`。"""
 
@@ -95,23 +123,26 @@ class SnapshotSource:
         graph, link_ends = self._build_graph()
         flows = group_services_by_flow(services)
         current_paths = {key: installed_path(svcs) for key, svcs in flows.items()}
-        primary_access = {}
-        for key in flows:
-            acc = primary_access_of(current_paths[key], key, link_ends)
-            if acc is not None:
-                primary_access[key] = acc
         return NetworkSnapshot(
             graph=graph,
             flows=flows,
             current_paths=current_paths,
-            test_service_flow={
-                service.service_id: key
-                for key, svcs in flows.items()
-                for service in svcs
-                if service_is_test(service)
-            },
-            primary_access=primary_access,
+            test_service_flow=sample_scope(flows),
+            primary_access=primary_access_map(flows, current_paths, link_ends),
         )
+
+    def running_flow_map(self) -> dict[str, tuple[str, str]]:
+        """轻量对账：running 业务 `serviceId -> flow 键`（只用业务列表，不拉详情）。
+
+        flow 键与 `Service.flow_key` 同口径（无序端点对，见 `flow_key_of`）。供控制
+        循环判断「是否有 running 业务尚未被规划」，不触发完整快照的详情拉取。
+        """
+        out: dict[str, tuple[str, str]] = {}
+        for s in self._client.get_services().get("services", []):
+            if s.get("status") != "running":
+                continue
+            out[s["serviceId"]] = flow_key_of(s["srcNodeId"], s["dstNodeId"])
+        return out
 
     def _running_services(self) -> list[Service]:
         """拉 running 业务的完整详情（含 requirement/path/actual）。"""

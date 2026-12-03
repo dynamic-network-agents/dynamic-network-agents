@@ -3,10 +3,13 @@ from common.modeling.models import (
     Actual,
     Event,
     Link,
+    LinkParams,
     Node,
     Requirement,
     Service,
     ServicePath,
+    flow_key_of,
+    link_params_of,
 )
 
 
@@ -75,3 +78,30 @@ def test_service_flow_grouping():
     # flow_key 是无序端点对：A→B 与 B→A 合并为 1 个 flow
     assert len(groups) == 1
     assert len(groups[("UAV1", "UAV2")]) == 3
+
+
+# --------------------------------------------------------------------------- flow 键口径
+def test_flow_key_of_is_unordered_pair():
+    """flow 键 = 无序端点对（字典序小的在前），正反业务同键。"""
+    assert flow_key_of("UAV1", "UAV2") == ("UAV1", "UAV2")
+    assert flow_key_of("UAV2", "UAV1") == ("UAV1", "UAV2")
+    assert flow_key_of("UAV1", "UAV1") == ("UAV1", "UAV1")
+
+
+def test_service_flow_key_uses_shared_helper():
+    """`Service.flow_key` 与 `flow_key_of` 同口径（避免两处排序规则漂移）。"""
+    s = Service(service_id="A", src_node_id="UAV2", dst_node_id="UAV1")
+    assert s.flow_key == flow_key_of("UAV2", "UAV1") == ("UAV1", "UAV2")
+
+
+# --------------------------------------------------------------------------- 边属性 → 链路参数
+def test_link_params_of_reads_graph_edge_attributes():
+    """边属性 dict → `LinkParams`（compose_qos 与 path_cost 共用这一份实现）。"""
+    params = link_params_of({
+        "delay_ms": 12.5, "jitter_ms": 3.0, "bandwidth_bps": 8_000_000,
+        "ber": 1e-4, "packet_loss_rate": 0.02,
+    })
+    assert params == LinkParams(
+        delay_ms=12.5, jitter_ms=3.0, bandwidth_bps=8_000_000,
+        ber=1e-4, packet_loss_rate=0.02,
+    )

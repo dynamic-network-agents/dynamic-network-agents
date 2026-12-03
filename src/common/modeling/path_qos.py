@@ -15,7 +15,8 @@ from dataclasses import dataclass
 
 import networkx as nx
 
-from common.modeling.models import LinkParams
+from common.modeling.graph_index import require_link_ends
+from common.modeling.models import LinkParams, link_params_of
 
 
 @dataclass
@@ -51,23 +52,18 @@ def compose_from_params(params: list[LinkParams]) -> QoSMetrics:
 
 
 def edge_data_by_link_id(graph: nx.MultiGraph, link_id: str) -> dict:
-    """按 link_id（即 MultiGraph 边 key）取边属性。找不到抛 KeyError。"""
-    for u, v, key in graph.edges(keys=True):
-        if key == link_id:
-            return graph.get_edge_data(u, v, key)
-    raise KeyError(f"链路 {link_id} 不在图中")
+    """按 link_id（即 MultiGraph 边 key）取边属性。找不到抛 KeyError。
+
+    走 `link_index` 的 O(1) 查表（原先是 O(E) 全图扫描）。这条路径在候选生成
+    里被 `compose_qos` + `path_cost` 每候选每跳调用，是热路径。
+    """
+    u, v = require_link_ends(graph, link_id)
+    return graph.get_edge_data(u, v, link_id)
 
 
 def compose_qos(link_ids: list[str], graph: nx.MultiGraph) -> QoSMetrics:
     """由链路 id 序列（对齐 API segments）从图里取参数并合成端到端 QoS。"""
-    params: list[LinkParams] = []
-    for lid in link_ids:
-        data = edge_data_by_link_id(graph, lid)
-        params.append(LinkParams(
-            delay_ms=data["delay_ms"],
-            jitter_ms=data["jitter_ms"],
-            bandwidth_bps=data["bandwidth_bps"],
-            ber=data["ber"],
-            packet_loss_rate=data["packet_loss_rate"],
-        ))
+    params: list[LinkParams] = [
+        link_params_of(edge_data_by_link_id(graph, lid)) for lid in link_ids
+    ]
     return compose_from_params(params)

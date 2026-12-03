@@ -15,7 +15,7 @@ from pathlib import Path
 
 import networkx as nx
 
-from common.modeling.models import Link, LinkParams
+from common.modeling.models import Link, LinkParams, link_params_of
 from common.modeling.path_qos import edge_data_by_link_id
 
 # 默认代价权重（与 configs/qos.yaml 的 link_cost_weights 一致）
@@ -94,12 +94,5 @@ def path_cost(
     total = 0.0
     for lid in link_ids:
         data = edge_data_by_link_id(graph, lid)
-        params = LinkParams(
-            delay_ms=data["delay_ms"],
-            jitter_ms=data["jitter_ms"],
-            bandwidth_bps=data["bandwidth_bps"],
-            ber=data["ber"],
-            packet_loss_rate=data["packet_loss_rate"],
-        )
-        total += _cost(data["link_type"], params, w)
+        total += _cost(data["link_type"], link_params_of(data), w)
     return total

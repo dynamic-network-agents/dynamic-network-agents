@@ -39,3 +39,30 @@ def test_optimize_unreachable():
     G.add_node("s")
     G.add_node("t")
     assert optimize_flow(G, "s", "t", _req(), k=10) is None
+
+
+def test_optimize_prefers_bandwidth_capable_parallel_edge():
+    """并行边按**带宽够用优先**择优（N2），不按时延最小。
+
+    窄边时延更小但带宽不足需求 → 若按时延挑，静态 QoS 的 `min(bw) < 需求`
+    会把整条路误杀（仿真器逐业务校验 `openapi.py:697`）。
+    """
+    G = nx.MultiGraph()
+    # s-a 并行：narrow 时延小但带宽 1Mbps；wide 时延大但带宽 20Mbps
+    G.add_edge("s", "a", key="narrow", link_type="microwave", delay_ms=10.0,
+               jitter_ms=1.0, bandwidth_bps=1_000_000, ber=1e-6,
+               packet_loss_rate=0.001, delay=10.0)
+    G.add_edge("s", "a", key="wide", link_type="fiber", delay_ms=20.0,
+               jitter_ms=1.0, bandwidth_bps=20_000_000, ber=1e-6,
+               packet_loss_rate=0.001, delay=20.0)
+    G.add_edge("a", "t", key="L2", link_type="microwave", delay_ms=10.0,
+               jitter_ms=1.0, bandwidth_bps=20_000_000, ber=1e-6,
+               packet_loss_rate=0.001, delay=10.0)
+
+    # 需求 10Mbps：narrow 装不下 → 必须选 wide，否则整条路被静态 QoS 误杀
+    req = Requirement(delay_ms=100.0, jitter_ms=50.0, bandwidth_bps=10_000_000,
+                      ber=1e-4, packet_loss_rate=0.01)
+    assert optimize_flow(G, "s", "t", req, k=10) == ["wide", "L2"]
+
+    # 需求 1Mbps：两条都装得下 → 取时延最小的 narrow
+    assert optimize_flow(G, "s", "t", _req(b=1_000_000), k=10) == ["narrow", "L2"]

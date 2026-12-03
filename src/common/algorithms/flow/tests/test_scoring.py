@@ -1,7 +1,8 @@
 """评分与达标判定单测（`flow_scoring.py`）。"""
 import networkx as nx
 
-from common.algorithms.flow.models import CapacityState, FlowClass, FlowPlan, PlanConfig
+from common.algorithms.flow.ledger import CapacityState
+from common.algorithms.flow.models import FlowClass, FlowPlan, PlanConfig
 from common.algorithms.flow.scoring import (
     flow_meets_utilization,
     predicted_compliance,
@@ -131,3 +132,52 @@ def test_score_with_state_uses_given_load():
 
     # 把利用率阈值压到 0.05（低于实际的 0.1）→ 不再达标
     assert score_with_state(plans, state, 0.05) == 0.0
+
+
+def test_score_with_state_overrides_match_manual_path_swap():
+    """路径覆盖（overrides）与「临时改 `flow_plan.path` 再打分」完全等价。
+
+    这是局部搜索去掉「隐式改写计划路径」的前提。
+    """
+    g = _chain_graph()
+    plans = _plans_for(g, [_svc("TSV1", "UAV1", "UAV2", 1_000_000)])
+    key = ("UAV1", "UAV2")
+    new_path = ["L4", "L5", "L3"]
+
+    # 覆盖版：不改 plans，账本按新路径重算
+    state = CapacityState.from_graph(g)
+    load = state.recompute_with_paths(plans, {key: new_path})
+    by_override = score_with_state(
+        plans, state.with_load(load), 1.0, overrides={key: new_path},
+    )
+
+    # 手工版：临时把计划路径换成新路径
+    original = plans[key].path
+    plans[key].path = new_path
+    manual_state = CapacityState.from_graph(g)
+    manual_state.load = manual_state.recompute(plans)
+    by_swap = score_with_state(plans, manual_state, 1.0)
+    plans[key].path = original
+
+    assert by_override == by_swap
+
+
+def test_score_with_state_overrides_do_not_touch_plans():
+    """覆盖打分不得改动 `FlowPlan.path`。"""
+    g = _chain_graph()
+    plans = _plans_for(g, [_svc("TSV1", "UAV1", "UAV2", 1_000_000)])
+    key = ("UAV1", "UAV2")
+    before = list(plans[key].path)
+
+    state = CapacityState.from_graph(g)
+    score_with_state(plans, state, 1.0, overrides={key: ["L4", "L5", "L3"]})
+
+    assert plans[key].path == before
+
+
+def test_weighted_score_with_paths_ignores_flows_absent_from_paths():
+    """不在 `paths` 里的 flow 按「无路径」计（不占容量、不计达标数）。"""
+    g = _chain_graph()
+    plans = _plans_for(g, [_svc("TSV1", "UAV1", "UAV2", 1_000_000)])
+    assert weighted_score_with_paths(plans, g, {}) == 0.0
+    assert weighted_score_with_paths(plans, g, {("UAV1", "UAV2"): None}) == 0.0

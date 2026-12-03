@@ -25,6 +25,8 @@ $$\max \sum_{f \in F} \alpha_f \cdot \mathbb{1}[\text{flow } f \text{ 预测达�
 **需求交集判定确实必要，不能按 service 逐个规划**。
 flow 键是**无序端点对**（【据】`sim_src/netsim/openapi.py:1746` `_flow_for` 按 src/dst IP 键控）：
 A→E、A→F、A→G 是 3 个不同 flow（可走不同路径），而 A→E 与 E→A 是同一个 flow。
+键的**唯一实现**是 `common/modeling/models.py::flow_key_of(src, dst)`——
+`Service.flow_key` 与快照对账 `running_flow_map()` 都用它，避免多处各写一遍排序规则。
 详见 [场景脚本特征梳理](../simulator/场景脚本特征梳理.md) §3.4。
 
 ---
@@ -67,12 +69,15 @@ node 级），所以同一个节点的两个方向要分别比。flow_key 是无
 
 **代码**：`src/common/algorithms/flow/placement.py::place_flow`
 
-1. **Test 优先**：非硬失败的 flow 按 $w_f$ 降序，逐条选"静态可行 + 方向容量装得下"的最便宜路径；装不下则退化为"最便宜静态可行路径"并标 `degraded`。
-2. **背景填位**：纯背景 flow 在剩余容量里选"最大链路利用率最小"的路径（least-contention），不改混合 flow（混合 flow 已随 test 一起定）。
+1. **Test 优先（方案 A：摊开）**：非硬失败的 flow 按 $w_f$ 降序，在"静态可行 + 方向容量装得下"的候选里，选**叠加后自身方向最大利用率最小**的路径；都装不下则取利用率最低的一条并标 `degraded`。
+2. **F1/F2 与纯背景（方案 B：紧凑装箱）**：在剩余容量里，选"装得下"的候选中**叠加后自身方向最大利用率最大**的路径（塞进刚好合适的窄路径，宽链路留空给之后的大 flow）；都装不下则取利用率最低者，尽量少挤占 test 链路。不改混合 flow 的 test 部分（混合 flow 已随 test 一起定）。
+3. **并行链路按当下账本重选**（`resolve_parallel`，2026-12-02 起）：候选的每个**中间跳**，在带宽够用的并行边中选"加上本 flow 后该方向利用率最低"的一条（并列按时延、再按 linkId）。**首/末跳不动**（主接入，N0 钉死）；重选后须仍过静态 QoS，且不得落在实测违约的惩罚集里。
 
-**least-contention 的口径修正（2026-11-25）**：原来用**全网**最大利用率，只要网上存在
-一条不可避瓶颈，所有候选就并列成同一个值，退化成"取第一条"。现在只看**候选自身**
-经过的链路方向（`path_utilization`）。
+> **为什么按"叠加后利用率"选**：利用率依赖实时账本，账本在贪心过程中逐条变化，所以只能在放置时选，不能在候选生成阶段静态排序。候选集、K-最短、静态 QoS 口径都不变。
+>
+> **已知代价（2026-12-02 实测，见 [扩展指引](扩展指引.md) §3.2）**：在当前场景库上，以"预测达标加权数"为指标，当前准则合计 13612，**低于**改动前的首次适应（14170，-3.9%），但 `degraded` 从 5 降到 2。这一结论不否定准则对抗扰动的价值，但说明它**不是**预测达标数的优化方向。
+
+**利用率口径修正（2026-11-25）**：原来用**全网**最大利用率，只要网上存在一条不可避瓶颈，所有候选就并列成同一个值，退化成"取第一条"。现在只看**候选自身**经过的链路方向（`path_utilization`）。
 
 ---
 
@@ -103,11 +108,23 @@ node 级），所以同一个节点的两个方向要分别比。flow_key 是无
 **代码**：`src/common/algorithms/flow/placement.py::local_search`
 
 对**未预测达标**的 test flow 逐个换候选路径，只要优先级加权达标数提升就接受
-（hill-climb），轮数上限 `local_search_rounds`。
+（hill-climb），轮数上限 `local_search_rounds`。实现拆成四步：
 
-> **复杂度**：每次试算候选都**全量重算**负载（O(flows × candidates × flows)）。
-> 本轮**刻意不优化**——保持与重构前行为逐位一致。优化方向见
-> [扩展指引](扩展指引.md) §3。
+| 步骤 | 函数 | 职责 |
+|---|---|---|
+| 1 | `_searchable` | 值不值得搜：硬失败 / 纯背景 / 无路径 / **已达标** → 不搜 |
+| 2 | `CapacityState.without_flow` | 基底账本：当前负载 − 该 flow 自己的占用 |
+| 3 | `_best_trial` | 逐个候选试算，挑出分数最高且优于当前分的那个（**纯函数**） |
+| 4 | `local_search` | 编排前三步，**唯一对 `flow_plan.path` 的写入就是「采纳」** |
+
+> **负载试算**：增量法（`without_flow` + `with_flow`），与全量 `recompute_with_paths`
+> 结果逐键一致（含键集合，不允许 0 值残键；由 `CapacityState._prune_zero` 保证），
+> 见 `src/common/algorithms/flow/tests/test_capacity_state.py` 与
+> `tests/test_local_search_incremental.py`。
+> **并行重选**：试算候选时同样按"去掉本 flow 自身占用后"的账本重选中间跳并行链路（`resolve_parallel`），惩罚集同样生效。
+> **打分用路径覆盖**：试算时通过 `score_with_state(..., overrides=…)` 按假设路径打分，
+> **不临时改写 `FlowPlan.path`**（改写再恢复的旧做法已废弃，见 [扩展指引](扩展指引.md) §3）。
+> 优化方向见 [扩展指引](扩展指引.md) §3。
 
 ---
 
@@ -117,10 +134,10 @@ node 级），所以同一个节点的两个方向要分别比。flow_key 是无
 
 | 函数 | 用途 |
 |---|---|
-| `flow_meets_utilization` | 单 flow 是否预测达标（全部 test 业务的自身方向最大利用率 ≤ `utilization_limit`） |
-| `score_with_state` | 按给定负载算优先级加权达标数 |
+| `flow_meets_utilization` | 单 flow 是否预测达标（全部 test 业务的自身方向最大利用率 ≤ `utilization_limit`）；可传 `path` 按**假设路径**判定 |
+| `score_with_state` | 按给定负载算优先级加权达标数；可传 `overrides`（`flow_key -> 假设路径`）**不改动 `FlowPlan.path`** |
 | `weighted_score` | 按各 flow **当前计划里的路径**评分 |
-| `weighted_score_with_paths` | 按**给定路径**评分（用于与「已装路径」对比得 Δscore） |
+| `weighted_score_with_paths` | 按**给定路径**评分（用于与「已装路径」对比得 Δscore）；不再临时改写 `plans` |
 | `predicted_compliance` | 逐 flow 的预测达标布尔（供闭环校验「预测 vs 实测」） |
 
 **达标判据**：某 flow 的**全部 test 业务**，在其**自身方向**上的最大链路利用率
@@ -164,12 +181,17 @@ node 级），所以同一个节点的两个方向要分别比。flow_key 是无
 
 | 模块 | 职责 |
 | --- | --- |
-| `flow/models.py` | `FlowClass` / `FlowPlan` / `PlanConfig` / `CapacityState` 容量账本 |
-| `flow/classification.py` | F1/F2/F3 分类 |
+| `flow/models.py` | 规划域纯模型（`FlowClass` / `FlowPlan` / `PlanConfig`） |
+| `flow/ledger.py` | 规划期容量账本（`CapacityState`：图 + 单向容量 + 方向负载 + 增量试算） |
+| `flow/classification.py` | F1/F2/F3 分类 + `UavDemand` 汇总（只服务分类） |
 | `flow/candidates.py` | 路径归一化 + K-最短候选生成 |
 | `flow/scoring.py` | 达标判定与加权评分 |
-| `flow/placement.py` | 两阶段贪心 + 局部搜索 |
+| `flow/placement.py` | 放置顺序（`placement_order`）+ 两阶段贪心 + 局部搜索 |
 | `flow/planner.py` | 门面：重导出公共 API + `plan()` 编排 |
+
+单测：`flow/tests/test_ledger.py`（账本增量==全量）、
+`flow/tests/test_local_search_incremental.py`（增量==全量、试算不改 plans）、
+`flow/tests/test_scoring.py`（路径覆盖等价性）。
 
 ---
 

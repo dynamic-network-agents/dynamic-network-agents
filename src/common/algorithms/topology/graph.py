@@ -11,16 +11,19 @@
 显式剔除，避免把 1Gbps 光纤误当可用的业务链路。
 
 **并行链路的择优规则（N2）**：仿真器允许同一对节点之间有多条链路（骨干
-fiber+satcom 双路、簇内 mesh 环边×最近邻边撞车）。`node_path_to_link_ids`
-原先只按 `delay` 取最小者，会挑中「时延最小但带宽更窄」的那条 → 静态 QoS
-的 `min(bw) < 需求` 把整条路误杀，而另一条并行边其实可行。现在改为
-**带宽够用优先、时延次之**。
+fiber+satcom 双路、簇内 mesh 环边×最近邻边撞车）。若按时延最小择优，会挑中
+「时延最小但带宽更窄」的那条 → 静态 QoS 的 `min(bw) < 需求` 把整条路误杀，
+而另一条并行边其实可行。故择优改为**带宽够用优先、时延次之**。
+
+该规则**只有一处实现**：`node_path_link_options`（返回每跳按择优顺序排好的
+备选列表，首项即主选）。`node_path_to_link_ids` 只是取其首项的薄封装。
 """
 from __future__ import annotations
 
 import networkx as nx
 
 from common.modeling.flow import FlowKey
+from common.modeling.graph_index import require_link_ends
 from common.modeling.models import Link, Node
 
 
@@ -32,7 +35,6 @@ def build_graph(
 ) -> nx.MultiGraph:
     G = nx.MultiGraph()
 
-    online_ids = {n.node_id for n in nodes if n.online and n.node_id not in excluded_node_ids}
     for n in nodes:
         if n.online and n.node_id not in excluded_node_ids:
             G.add_node(
@@ -42,6 +44,7 @@ def build_graph(
                 ip=n.ip,
                 status=n.status,
             )
+    online_ids = set(G.nodes())
 
     for l in links:
         if not l.up:
@@ -53,22 +56,27 @@ def build_graph(
             continue
         if l.src_node_id not in online_ids or l.dst_node_id not in online_ids:
             continue
-        p = l.params
-        G.add_edge(
-            l.src_node_id,
-            l.dst_node_id,
-            key=l.link_id,
-            link_id=l.link_id,
-            link_type=l.link_type,
-            delay_ms=p.delay_ms if p else 0.0,
-            jitter_ms=p.jitter_ms if p else 0.0,
-            bandwidth_bps=p.bandwidth_bps if p else 0,
-            ber=p.ber if p else 0.0,
-            packet_loss_rate=p.packet_loss_rate if p else 0.0,
-            delay=p.delay_ms if p else 0.0,  # 最短路径权重
-        )
+        G.add_edge(l.src_node_id, l.dst_node_id, key=l.link_id, **_edge_attrs(l))
 
     return G
+
+
+def _edge_attrs(link: Link) -> dict:
+    """边的 5 项链路参数 + `delay` 权重（K-最短路径用）。
+
+    缺参数（`params is None`）时各项取 0 —— 与旧实现逐字段一致。
+    """
+    p = link.params
+    return {
+        "link_id": link.link_id,
+        "link_type": link.link_type,
+        "delay_ms": p.delay_ms if p else 0.0,
+        "jitter_ms": p.jitter_ms if p else 0.0,
+        "bandwidth_bps": p.bandwidth_bps if p else 0,
+        "ber": p.ber if p else 0.0,
+        "packet_loss_rate": p.packet_loss_rate if p else 0.0,
+        "delay": p.delay_ms if p else 0.0,  # 最短路径权重
+    }
 
 
 def parse_nodes(raw: list[dict]) -> list[Node]:
@@ -80,29 +88,12 @@ def parse_links(raw: list[dict]) -> list[Link]:
 
 
 def link_endpoints(graph: nx.MultiGraph, link_id: str) -> tuple[str, str]:
-    """返回链路两端节点 (u, v)。找不到抛 KeyError。"""
-    for u, v, key in graph.edges(keys=True):
-        if key == link_id:
-            return (u, v)
-    raise KeyError(f"链路 {link_id} 不在图中")
+    """返回链路两端节点 (u, v)。找不到抛 KeyError。
 
-def _pick_parallel(
-    options: list[tuple[str, dict]],
-    prefer_bw: int | None,
-) -> str:
-    """并行链路里挑一条：**带宽够用优先，其次时延最小**（N2）。
-
-    `prefer_bw` 是本 flow 的需求带宽。仿真器逐业务校验 `min(路径各链路带宽)
-    ≥ 需求`（`sim_src/netsim/openapi.py:697`），若按时延最小挑到一条窄边，
-    静态 QoS 会把整条路误杀，而另一条并行边可能可行。
+    走 `require_link_ends` 的 O(1) 查表（原先是 O(E) 全图扫描，见
+    `common/modeling/graph_index.py` 的性能实测）。
     """
-    pool = options
-    if prefer_bw is not None:
-        fitting = [(k, d) for k, d in options
-                   if int(d.get("bandwidth_bps", 0)) >= prefer_bw]
-        if fitting:
-            pool = fitting
-    return min(pool, key=lambda kv: kv[1].get("delay", 0.0))[0]
+    return require_link_ends(graph, link_id)
 
 
 def node_path_link_options(
@@ -137,14 +128,12 @@ def node_path_to_link_ids(
     node_path: list[str],
     prefer_bw: int | None = None,
 ) -> list[str]:
-    """节点路径 -> 链路 id 序列；每跳在并行链路中择优（带宽够用优先、时延次之）。"""
-    link_ids: list[str] = []
-    for i in range(len(node_path) - 1):
-        u, v = node_path[i], node_path[i + 1]
-        if not graph.has_edge(u, v):
-            raise KeyError(f"节点 {u} 与 {v} 之间无链路")
-        link_ids.append(_pick_parallel(list(graph[u][v].items()), prefer_bw))
-    return link_ids
+    """节点路径 -> 链路 id 序列；每跳在并行链路中择优（带宽够用优先、时延次之）。
+
+    择优规则**只有一处实现**：`node_path_link_options`（N2）。本函数取每跳
+    备选列表的首项（主选），不再自带一份择优逻辑，避免两份实现漂移。
+    """
+    return [opts[0] for opts in node_path_link_options(graph, node_path, prefer_bw)]
 
 
 def normalize_path(

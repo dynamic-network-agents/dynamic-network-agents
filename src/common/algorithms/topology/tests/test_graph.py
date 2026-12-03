@@ -96,3 +96,15 @@ def test_node_path_link_options_lists_parallel_alternatives():
     assert options == [["L2", "L1"]]      # 带宽够用的排前面
     options = node_path_link_options(G, ["A", "B"])
     assert options == [["L1", "L2"]]      # 无需求带宽时按时延
+
+
+def test_node_path_to_link_ids_matches_options_main_pick():
+    """`node_path_to_link_ids` = `node_path_link_options` 每跳首项（N2 单一来源）。
+
+    择优规则只有一处实现（`node_path_link_options`），本函数是薄封装，
+    二者的主选必须逐跳一致——不一致即说明规则被复制成了两份。
+    """
+    G = _parallel_graph()
+    for prefer_bw in (None, 1_000_000, 10_000_000, 999_999_999):
+        options = node_path_link_options(G, ["A", "B"], prefer_bw)
+        assert node_path_to_link_ids(G, ["A", "B"], prefer_bw) == [options[0][0]]

@@ -22,12 +22,14 @@ def optimize_flow(
     """返回满足 QoS 约束且代价最小的链路 id 序列；无可行路径返回 None。"""
     candidates: list[tuple[float, float, list[str]]] = []
     for node_path in k_shortest_paths(graph, src, dst, k):
-        link_ids = node_path_to_link_ids(graph, node_path)
+        # prefer_bw=N2：并行链路按「带宽够用优先、时延次之」择优，否则会挑中
+        # 「时延最小但带宽更窄」的那条 → 静态 QoS 的 min(bw) < 需求 把整条路误杀。
+        link_ids = node_path_to_link_ids(graph, node_path, prefer_bw=requirement.bandwidth_bps)
         qos = compose_qos(link_ids, graph)
         if not check_qos(qos, requirement).feasible:
             continue
-        cost = path_cost(link_ids, graph, weights)
-        candidates.append((cost, qos.delay_ms, link_ids))   # todo 为什么按照时延对 candidates 排序
+        # 排序键 = (代价, 时延)：代价相同时按时延升序兜底，保证结果确定可复现
+        candidates.append((path_cost(link_ids, graph, weights), qos.delay_ms, link_ids))
     if not candidates:
         return None
     candidates.sort(key=lambda x: (x[0], x[1]))  # 代价升序，时延升序

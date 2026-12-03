@@ -147,7 +147,9 @@ def enumerate_candidates(flows, graph, k):
         cands = []
         if req is not None:
             for np_ in k_shortest_paths(graph, key[0], key[1], k):
-                lid = node_path_to_link_ids(graph, np_)
+                # prefer_bw=N2：并行链路按「带宽够用优先、时延次之」择优，否则会
+                # 挑中「时延最小但带宽更窄」的那条 → 静态 QoS 误杀整条路。
+                lid = node_path_to_link_ids(graph, np_, prefer_bw=req.bandwidth_bps)
                 if check_qos(compose_qos(lid, graph), req).feasible:
                     cands.append(tuple(lid))
         out[key] = cands or [()]
