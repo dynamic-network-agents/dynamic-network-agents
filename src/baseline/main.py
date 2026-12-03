@@ -3,8 +3,13 @@
 当前最小运行版本不含 Agent/LLM，闭环由确定性算法驱动；
 未来 Agent 模块的入口应另建于 `src/agents/`，复用同一套 `common/` 底座
 （感知 `common/perception/`、闭环控制 `common/control/`、算法 `common/algorithms/`）。
+
+**日志**：由 `common/observability/logging_setup.py` 统一落到 `src/log/`
+（run 主日志 + 按天日志 + 错误日志，可选 JSONL 机读副本）。
 """
 from __future__ import annotations
+
+import logging
 
 from common.config.settings import load_open_token, load_settings
 from common.control.config import (
@@ -15,7 +20,10 @@ from common.control.config import (
     StartupConfig,
 )
 from common.control.loop import Orchestrator
+from common.observability.logging_setup import setup_logging
 from common.simulator.client import SimulatorClient
+
+log = logging.getLogger("baseline.main")
 
 
 def main() -> None:
@@ -23,6 +31,10 @@ def main() -> None:
     app = settings["app"]
     sim = settings["simulator"]
     qos = settings.get("qos", {})
+
+    # 日志落盘（src/log/）；级别/目录可用 B03_LOG_LEVEL / B03_LOG_DIR 覆盖
+    paths = setup_logging(tag=app.get("agent_id"))
+    log.info("日志已就绪：%s", "、".join(str(p) for p in paths.all()))
 
     token = load_open_token(sim.get("token_file"))
 
