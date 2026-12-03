@@ -45,6 +45,8 @@ from enum import Enum
 from typing import Callable
 
 from common.algorithms.flow.planner import FlowPlan, PlanConfig, plan, predicted_compliance
+from common.algorithms.topology.capacity import capacity_map, installed_load
+from common.algorithms.topology.graph import link_endpoints
 from common.control.config import (
     ConvergenceConfig,
     DispatchConfig,
@@ -59,6 +61,7 @@ from common.control.triggers import TriggerTracker
 from common.control.verifier import PathVerifier
 from common.modeling.flow import FlowKey, service_is_test
 from common.observability.flow_report import flow_plan_report, flow_state_report
+from common.observability.link_report import link_load_report, link_load_summary
 from common.perception.events import EventSource
 from common.perception.snapshot import NetworkSnapshot, SnapshotSource
 from common.simulator.client import SimulatorClient
@@ -359,6 +362,65 @@ class Orchestrator:
                 snapshot.current_paths.get(key, []),
                 _measured_of(svcs),
             )
+            log.info(report.line, extra=report.extra)
+
+        self._log_link_load(snapshot)
+
+    def _log_link_load(self, snapshot: NetworkSnapshot) -> None:
+        """epoch 开始：逐链路打「带宽 + 现状占用」。
+
+        **占用口径**：各 flow 的**需求带宽之和**按方向累加到**已装路径**上
+        （与容量账本 `directional_demand` 同口径，见
+        `common/algorithms/topology/capacity.py::installed_load`）——
+        是**模型占用**，不是实测吞吐（公开 API 不提供链路级实测流量）。
+
+        链路**全双工**：两个方向是独立令牌桶，各自与带宽比较，**不相加**；
+        占用 > 带宽即「超容」（对应节点级接入链路的容量墙）。
+
+        现状路径失效（链路已断/不连续）的 flow 直接跳过，不算负载。
+        """
+        graph = snapshot.graph
+        load = installed_load(snapshot.flows, snapshot.current_paths, graph)
+        capacity = capacity_map(graph)
+        link_types = {
+            link_id: data.get("link_type", "?")
+            for _u, _v, link_id, data in graph.edges(keys=True, data=True)
+        }
+
+        reports = []
+        over_capacity: list[dict] = []
+        used_count = 0
+        max_util = 0.0
+        max_util_link = ""
+        for link_id in sorted(capacity):
+            end_a, end_b = link_endpoints(graph, link_id)
+            bandwidth = capacity[link_id]
+            load_ab = load.load_of(link_id, end_a, end_b)
+            load_ba = load.load_of(link_id, end_b, end_a)
+            if load_ab or load_ba:
+                used_count += 1
+            reports.append(link_load_report(
+                link_id, link_types.get(link_id, "?"), end_a, end_b, bandwidth,
+                load_ab, load_ba, load.flow_counts.get(link_id, 0),
+            ))
+            for direction, value in ((f"{end_a}→{end_b}", load_ab),
+                                     (f"{end_b}→{end_a}", load_ba)):
+                if bandwidth <= 0:
+                    continue
+                util = value / bandwidth
+                if util > 1.0:
+                    over_capacity.append(
+                        {"link_id": link_id, "direction": direction, "util": util},
+                    )
+                if util > max_util:
+                    max_util = util
+                    max_util_link = f"{link_id} {direction}"
+
+        summary = link_load_summary(
+            len(capacity), used_count, over_capacity, max_util, max_util_link,
+        )
+        log.info(summary.line, extra=summary.extra)
+        for report in reports:
             log.info(report.line, extra=report.extra)
 
     def _log_plan(

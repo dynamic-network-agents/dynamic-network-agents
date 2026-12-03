@@ -39,7 +39,7 @@ baseline 是确定性闭环、全程不走 LLM，放进共享层会给它引入�
 | `common/simulator/` | 仿真器 HTTP 适配 | `client.py`（`SimulatorClient`：`_send`/`_decode`/`_request`）、`executor.py`（`PathExecutor`） | `client.py` 仅 `requests`；`executor.py` 依赖 `common.algorithms.topology`（校验用） |
 | `common/control/` | 闭环控制：epoch 状态机 / 下发闸门 / 实测校验 | `loop.py`（`Orchestrator`：相位机 + epoch 编排）、`config.py`（四组子配置）、`triggers.py`（`TriggerTracker`）、`reconcile.py`（`ReconcileTracker`）、`dispatcher.py`（`BatchDispatcher`）、`dispatch_gate.py`（下发闸门）、`verifier.py`（采样投票 + 惩罚集） | `common.perception` + `common.simulator` + `common.algorithms.flow` |
 | `common/config/` | 配置加载 + 令牌读取，**无 IO 之外的业务逻辑** | `settings.py`（`load_settings` / `load_open_token`） | 仅 stdlib / 第三方（yaml、json），不依赖任何 src 模块 |
-| `common/observability/` | 观测留痕与指标产出（不参与决策） | `timeline.py`（`DecisionTimeline` / `EventKind`）、`metrics.py`（`collect_metrics` / `RunMetrics`）、`logging_setup.py`（日志落盘到 `src/log/`） | 仅 stdlib；baseline 与 agent 共用同一计时口径 |
+| `common/observability/` | 观测留痕与指标产出（不参与决策） | `timeline.py`（`DecisionTimeline` / `EventKind`）、`metrics.py`（`collect_metrics` / `RunMetrics`）、`logging_setup.py`（日志落盘到 `src/log/`）、`flow_report.py`（flow 行格式化）、`link_report.py`（链路带宽/占用行格式化） | 仅 stdlib；baseline 与 agent 共用同一计时口径 |
 | `common/util/` | 通用工具（预留，当前空壳） | — | 仅 stdlib |
 | `baseline/` | 传统路径：确定性事件驱动重路由闭环 + 入口（无 Agent/LLM） | `main.py`（入口） | `common/*` |
 | `agents/ops/` | 运维智能体：态势采集、拓扑感知、链路质量评估、异常检测、故障诊断、自愈建议（**无写权限**） | `__init__.py`（`SituationReport` / `Anomaly` / `Diagnosis` 契约） | `common.perception` + `common.modeling` + `agents.llm` |
